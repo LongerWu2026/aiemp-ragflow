@@ -28,7 +28,8 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 from api.apps.auth import get_auth_client
 from api.db import FileType, UserTenantRole
-from api.db.db_models import TenantLLM
+from api.db.db_models import DB, TenantLLM
+from api.db.dameng_database import account_transaction
 from api.db.services.file_service import FileService
 from api.db.services.llm_service import get_init_tenant_llm
 from api.db.services.tenant_llm_service import TenantLLMService
@@ -625,6 +626,7 @@ def rollback_user_registration(user_id):
         pass
 
 
+@account_transaction(DB)
 def user_register(user_id, user):
     user["id"] = user_id
     tenant = {

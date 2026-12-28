@@ -30,9 +30,12 @@ def _is_duplicate_key_error(exc):
         token in message
         for token in (
             "duplicate",
-            "unique",
-            "constraint",
-            "primary key",
+            "unique constraint",
+            "unique index",
+            "违反唯一",
+            "唯一性约束",
+            "duplicate entry",
+            "duplicate key",
             "-6602",
             "-6603",
         )

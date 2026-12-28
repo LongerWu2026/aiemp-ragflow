@@ -29,6 +29,7 @@ from functools import wraps
 from quart_auth import AuthUser
 from itsdangerous.url_safe import URLSafeTimedSerializer as Serializer
 from peewee import Entity, InterfaceError, OperationalError, BigIntegerField, BooleanField, CharField, CompositeKey, DateTimeField, Field, FloatField, IntegerField, Metadata, Model, TextField
+from peewee import Expression, OP
 from playhouse.migrate import MySQLMigrator, PostgresqlMigrator, SchemaMigrator, migrate, operation
 from playhouse.pool import PooledMySQLDatabase, PooledPostgresqlDatabase
 
@@ -480,7 +481,7 @@ class RetryingPooledDamengDatabase(PooledDamengDatabase):
             except (OperationalError, InterfaceError) as e:
                 error_messages = ["connection", "closed", "broken pipe", "lost", "not connected"]
                 should_retry = any(msg in str(e).lower() for msg in error_messages)
-                if should_retry and attempt < self.max_retries:
+                if should_retry and not self.in_transaction() and attempt < self.max_retries:
                     logging.warning(
                         f"Dameng connection issue (attempt {attempt+1}/{self.max_retries}): {e}"
                     )
@@ -827,6 +828,7 @@ def init_database_tables(alter_fields=[]):
     members = inspect.getmembers(sys.modules[__name__], inspect.isclass)
     table_objs = []
     create_failed_list = []
+    created_tables = []
     for name, obj in members:
         if obj != DataBaseModel and issubclass(obj, DataBaseModel):
             table_objs.append(obj)
@@ -835,6 +837,7 @@ def init_database_tables(alter_fields=[]):
                 logging.debug(f"start create table {obj.__name__}")
                 try:
                     obj.create_table(safe=True)
+                    created_tables.append(obj.__name__)
                     logging.debug(f"create table success: {obj.__name__}")
                 except Exception as e:
                     logging.exception(e)
@@ -845,7 +848,12 @@ def init_database_tables(alter_fields=[]):
     if create_failed_list:
         logging.error(f"create tables failed: {create_failed_list}")
         raise Exception(f"create tables failed: {create_failed_list}")
-    migrate_db()
+    if isinstance(DB, PooledDamengDatabase) and created_tables and len(created_tables) == len(table_objs):
+        # Fresh schema: every table was just created from the current models,
+        # so historical migrations would only re-add existing columns.
+        logging.info("DaMeng schema created from current models, skip historical migrations.")
+    else:
+        migrate_db()
 
 
 def fill_db_model_object(model_object, human_model_dict):
@@ -885,15 +893,81 @@ class User(DataBaseModel, AuthUser):
         db_table = "user"
 
 
+class DamengEmptyString:
+    """DM Oracle mode stores empty strings as NULL. Restore them on read."""
+
+    __hash__ = Field.__hash__
+
+    def __eq__(self, other):
+        # A bound NULL in an equality predicate never matches a row.
+        if self.null and isinstance(other, str) and other == "":
+            return self.is_null()
+        return super().__eq__(other)
+
+    def __ne__(self, other):
+        if self.null and isinstance(other, str) and other == "":
+            return self.is_null(False)
+        return super().__ne__(other)
+
+    def _in_with_empty(self, values, negate):
+        values = list(values)
+        rest = [v for v in values if v != ""]
+        empty_pred = self.is_null(not negate)
+        if not rest:
+            return empty_pred
+        in_pred = Expression(self, OP.NOT_IN if negate else OP.IN, rest)
+        return Expression(empty_pred, OP.AND if negate else OP.OR, in_pred, flat=True)
+
+    def in_(self, *values):
+        if len(values) == 1 and isinstance(values[0], (list, tuple, set, frozenset)):
+            values = tuple(values[0])
+        if self.null and any(isinstance(v, str) and v == "" for v in values):
+            return self._in_with_empty(values, negate=False)
+        return super().in_(values)
+
+    def not_in(self, *values):
+        if len(values) == 1 and isinstance(values[0], (list, tuple, set, frozenset)):
+            values = tuple(values[0])
+        if self.null and any(isinstance(v, str) and v == "" for v in values):
+            return self._in_with_empty(values, negate=True)
+        return super().not_in(values)
+
+    def __init__(self, **kwargs):
+        super().__init__(null=isinstance(DB, PooledDamengDatabase), **kwargs)
+
+    def db_value(self, value):
+        if self.null and value == "":
+            return None
+        return super().db_value(value)
+
+    def python_value(self, value):
+        if self.null and value is None:
+            return ""
+        return super().python_value(value)
+
+
+class EmptyCharField(DamengEmptyString, CharField):
+    pass
+
+
+class EmptyTextField(DamengEmptyString, TextField):
+    pass
+
+
+class TenantModelIdField(EmptyCharField):
+    def __init__(self, **kwargs):
+        super().__init__(max_length=128, index=True, **kwargs)
+
+
 class Tenant(DataBaseModel):
     id = CharField(max_length=32, primary_key=True)
     name = CharField(max_length=100, null=True, help_text="Tenant name", index=True)
     public_key = CharField(max_length=255, null=True, index=True)
-    llm_id = CharField(max_length=128, null=False, help_text="default llm ID", index=True)
-    embd_id = CharField(max_length=128, null=False, help_text="default embedding model ID", index=True)
-    asr_id = CharField(max_length=128, null=False, help_text="default ASR model ID", index=True)
-    img2txt_id = CharField(max_length=128, null=False, help_text="default image to text model ID", index=True)
-    rerank_id = CharField(max_length=128, null=False, help_text="default rerank model ID", index=True)
+    llm_id = TenantModelIdField(help_text="default llm ID")
+    embd_id = TenantModelIdField(help_text="default embedding model ID")
+    asr_id = TenantModelIdField(help_text="default ASR model ID")
+    img2txt_id = TenantModelIdField(help_text="default image to text model ID")
+    rerank_id = TenantModelIdField(help_text="default rerank model ID")
     tts_id = CharField(max_length=256, null=True, help_text="default tts model ID", index=True)
     parser_ids = CharField(max_length=256, null=False, help_text="document processors", index=True)
     credit = IntegerField(default=512, index=True)
@@ -964,7 +1038,7 @@ class TenantLLM(DataBaseModel):
     tenant_id = CharField(max_length=32, null=False, index=True)
     llm_factory = CharField(max_length=128, null=False, help_text="LLM factory name", index=True)
     model_type = CharField(max_length=128, null=True, help_text="LLM, Text Embedding, Image2Text, ASR", index=True)
-    llm_name = CharField(max_length=128, null=True, help_text="LLM name", default="", index=True)
+    llm_name = EmptyCharField(max_length=128, help_text="LLM name", default="", index=True)
     api_key = TextField(null=True, help_text="API KEY")
     api_base = CharField(max_length=255, null=True, help_text="API Base")
     max_tokens = IntegerField(default=8192, index=True)
@@ -999,7 +1073,7 @@ class Knowledgebase(DataBaseModel):
     name = CharField(max_length=128, null=False, help_text="KB name", index=True)
     language = CharField(max_length=32, null=True, default="Chinese" if "zh_CN" in os.getenv("LANG", "") else "English", help_text="English|Chinese", index=True)
     description = TextField(null=True, help_text="KB description")
-    embd_id = CharField(max_length=128, null=False, help_text="default embedding model ID", index=True)
+    embd_id = EmptyCharField(max_length=128, help_text="default embedding model ID", index=True)
     permission = CharField(max_length=16, null=False, help_text="me|team", default="me", index=True)
     created_by = CharField(max_length=32, null=False, index=True)
     doc_num = IntegerField(default=0, index=True)
@@ -1048,7 +1122,7 @@ class Document(DataBaseModel):
     progress_msg = TextField(null=True, help_text="process message", default="")
     process_begin_at = DateTimeField(null=True, index=True)
     process_duration = FloatField(default=0)
-    suffix = CharField(max_length=32, null=False, help_text="The real file extension suffix", index=True)
+    suffix = EmptyCharField(max_length=32, help_text="The real file extension suffix", index=True)
 
     run = CharField(max_length=1, null=True, help_text="start to run processing or cancel.(1: run it; 2: cancel)", default="0", index=True)
     status = CharField(max_length=1, null=True, help_text="is it validate(0: wasted, 1: validate)", default="1", index=True)
@@ -1066,7 +1140,7 @@ class File(DataBaseModel):
     location = CharField(max_length=255, null=True, help_text="where dose it store", index=True)
     size = IntegerField(default=0, index=True)
     type = CharField(max_length=32, null=False, help_text="file extension", index=True)
-    source_type = CharField(max_length=128, null=False, default="", help_text="where dose this document come from", index=True)
+    source_type = EmptyCharField(max_length=128, default="", help_text="where dose this document come from", index=True)
 
     class Meta:
         db_table = "file"
@@ -1086,7 +1160,7 @@ class Task(DataBaseModel):
     doc_id = CharField(max_length=32, null=False, index=True)
     from_page = IntegerField(default=0)
     to_page = IntegerField(default=100000000)
-    task_type = CharField(max_length=32, null=False, default="")
+    task_type = EmptyCharField(max_length=32, default="")
     priority = IntegerField(default=0)
 
     begin_at = DateTimeField(null=True, index=True)
@@ -1106,7 +1180,7 @@ class Dialog(DataBaseModel):
     description = TextField(null=True, help_text="Dialog description")
     icon = TextField(null=True, help_text="icon base64 string")
     language = CharField(max_length=32, null=True, default="Chinese" if "zh_CN" in os.getenv("LANG", "") else "English", help_text="English|Chinese", index=True)
-    llm_id = CharField(max_length=128, null=False, help_text="default llm ID")
+    llm_id = EmptyCharField(max_length=128, help_text="default llm ID")
 
     llm_setting = JSONField(null=False, default={"temperature": 0.1, "top_p": 0.3, "frequency_penalty": 0.7, "presence_penalty": 0.4, "max_tokens": 512})
     prompt_type = CharField(max_length=16, null=False, default="simple", help_text="simple|advanced", index=True)
@@ -1125,7 +1199,7 @@ class Dialog(DataBaseModel):
 
     do_refer = CharField(max_length=1, null=False, default="1", help_text="it needs to insert reference index into answer or not")
 
-    rerank_id = CharField(max_length=128, null=False, help_text="default rerank model ID")
+    rerank_id = EmptyCharField(max_length=128, help_text="default rerank model ID")
 
     kb_ids = JSONField(null=False, default=[])
     status = CharField(max_length=1, null=True, help_text="is it validate(0: wasted, 1: validate)", default="1", index=True)
@@ -1287,7 +1361,7 @@ class PipelineOperationLog(DataBaseModel):
     pipeline_title = CharField(max_length=32, null=True, help_text="Pipeline title", index=True)
     parser_id = CharField(max_length=32, null=False, help_text="Parser ID", index=True)
     document_name = CharField(max_length=255, null=False, help_text="File name")
-    document_suffix = CharField(max_length=255, null=False, help_text="File suffix")
+    document_suffix = EmptyCharField(max_length=255, help_text="File suffix")
     document_type = CharField(max_length=255, null=False, help_text="Document type")
     source_from = CharField(max_length=255, null=False, help_text="Source")
     progress = FloatField(default=0, index=True)
@@ -1295,7 +1369,7 @@ class PipelineOperationLog(DataBaseModel):
     process_begin_at = DateTimeField(null=True, index=True)
     process_duration = FloatField(default=0)
     dsl = JSONField(null=True, default=dict)
-    task_type = CharField(max_length=32, null=False, default="")
+    task_type = EmptyCharField(max_length=32, default="")
     operation_status = CharField(max_length=32, null=False, help_text="Operation status")
     avatar = TextField(null=True, help_text="avatar base64 string")
     status = CharField(max_length=1, null=True, help_text="is it validate(0: wasted, 1: validate)", default="1", index=True)
@@ -1363,7 +1437,7 @@ class SyncLogs(DataBaseModel):
     new_docs_indexed = IntegerField(default=0, index=False)
     total_docs_indexed = IntegerField(default=0, index=False)
     docs_removed_from_index = IntegerField(default=0, index=False)
-    error_msg = TextField(null=False, help_text="process message", default="")
+    error_msg = EmptyTextField(help_text="process message", default="")
     error_count = IntegerField(default=0, index=False)
     full_exception_trace = TextField(null=True, help_text="process message", default="")
     time_started = DateTimeField(null=True, index=True)
@@ -1428,7 +1502,7 @@ class EvaluationResult(DataBaseModel):
     id = CharField(max_length=32, primary_key=True)
     run_id = CharField(max_length=32, null=False, index=True, help_text="FK to evaluation_runs")
     case_id = CharField(max_length=32, null=False, index=True, help_text="FK to evaluation_cases")
-    generated_answer = TextField(null=False, help_text="generated answer")
+    generated_answer = EmptyTextField(help_text="generated answer")
     retrieved_chunks = JSONField(null=False, help_text="chunks that were retrieved")
     metrics = JSONField(null=False, help_text="all computed metrics")
     execution_time = FloatField(null=False, help_text="response time in seconds")
@@ -1446,8 +1520,8 @@ class Memory(DataBaseModel):
     tenant_id = CharField(max_length=32, null=False, index=True)
     memory_type = IntegerField(null=False, default=1, index=True, help_text="Bit flags (LSB->MSB): 1=raw, 2=semantic, 4=episodic, 8=procedural. E.g., 5 enables raw + episodic.")
     storage_type = CharField(max_length=32, default='table', null=False, index=True, help_text="table|graph")
-    embd_id = CharField(max_length=128, null=False, index=False, help_text="embedding model ID")
-    llm_id = CharField(max_length=128, null=False, index=False, help_text="chat model ID")
+    embd_id = EmptyCharField(max_length=128, index=False, help_text="embedding model ID")
+    llm_id = EmptyCharField(max_length=128, index=False, help_text="chat model ID")
     permissions = CharField(max_length=16, null=False, index=True, help_text="me|team", default="me")
     description = TextField(null=True, help_text="description")
     memory_size = IntegerField(default=5242880, null=False, index=False)
@@ -1463,11 +1537,20 @@ class SystemSettings(DataBaseModel):
     name = CharField(max_length=128, primary_key=True)
     source = CharField(max_length=32, null=False, index=False)
     data_type = CharField(max_length=32, null=False, index=False)
-    value = TextField(null=False, help_text="Configuration value (JSON, string, etc.)")
+    value = EmptyTextField(help_text="Configuration value (JSON, string, etc.)")
     class Meta:
         db_table = "system_settings"
 
 def alter_db_add_column(migrator, table_name, column_name, column_type):
+    if isinstance(DB, PooledDamengDatabase):
+        # Short-circuit on actual column presence so restarts against an
+        # up-to-date schema issue no ALTER at all.
+        try:
+            existing = {col.name.lower() for col in DB.get_columns(table_name)}
+            if column_name.lower() in existing:
+                return
+        except Exception:
+            logging.warning("DaMeng column lookup failed for %s.%s, fall through to migration", table_name, column_name)
     try:
         migrate(migrator.add_column(table_name, column_name, column_type))
     except OperationalError as ex:

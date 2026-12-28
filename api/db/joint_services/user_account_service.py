@@ -28,6 +28,8 @@ from api.db.services.file2document_service import File2DocumentService
 from api.db.services.knowledgebase_service import KnowledgebaseService
 from api.db.services.langfuse_service import TenantLangfuseService
 from api.db.services.llm_service import get_init_tenant_llm
+from api.db.db_models import DB
+from api.db.dameng_database import account_transaction
 from api.db.services.file_service import FileService
 from api.db.services.mcp_server_service import MCPServerService
 from api.db.services.search_service import SearchService
@@ -92,13 +94,14 @@ def create_new_user(user_info: dict) -> dict:
     try:
         tenant_llm = get_init_tenant_llm(user_id)
 
-        if not UserService.save(**user_info):
-            return {"success": False}
+        with account_transaction(DB):
+            if not UserService.save(**user_info):
+                return {"success": False}
 
-        TenantService.insert(**tenant)
-        UserTenantService.insert(**usr_tenant)
-        TenantLLMService.insert_many(tenant_llm)
-        FileService.insert(file)
+            TenantService.insert(**tenant)
+            UserTenantService.insert(**usr_tenant)
+            TenantLLMService.insert_many(tenant_llm)
+            FileService.insert(file)
 
         return {
             "success": True,

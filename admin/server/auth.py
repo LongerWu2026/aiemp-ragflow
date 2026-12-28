@@ -28,6 +28,8 @@ from api.common.exceptions import AdminException, UserNotFoundError
 from api.common.base64 import encode_to_base64
 from api.db.services import UserService
 from api.db import UserTenantRole
+from api.db.db_models import DB
+from api.db.dameng_database import account_transaction
 from api.db.services.user_service import TenantService, UserTenantService
 from common.constants import ActiveEnum, StatusEnum
 from api.utils.crypt import decrypt
@@ -72,6 +74,7 @@ def setup_auth(login_manager):
             return None
 
 
+@account_transaction(DB)
 def init_default_admin():
     # Verify that at least one active admin user exists. If not, create a default one.
     users = UserService.query(is_superuser=True)
@@ -110,7 +113,8 @@ def add_tenant_for_admin(user_info: dict, role: str):
         "embd_id": settings.EMBEDDING_MDL,
         "asr_id": settings.ASR_MDL,
         "parser_ids": settings.PARSERS,
-        "img2txt_id": settings.IMAGE2TEXT_MDL
+        "img2txt_id": settings.IMAGE2TEXT_MDL,
+        "rerank_id": settings.RERANK_MDL,
     }
     usr_tenant = {
         "tenant_id": user_info["id"],

@@ -19,6 +19,7 @@ import peewee
 from peewee import InterfaceError, OperationalError
 
 from api.db.db_models import DB
+from api.db.dameng_database import DamengDatabase
 from common.misc_utils import get_uuid
 from common.time_utils import current_timestamp, datetime_format
 
@@ -192,7 +193,7 @@ class CommonService:
         """
         current_ts = current_timestamp()
         current_datetime = datetime_format(datetime.now())
-        with DB.atomic():
+        with DB.transaction() if isinstance(DB, DamengDatabase) else DB.atomic():
             for d in data_list:
                 d["create_time"] = current_ts
                 d["create_date"] = current_datetime

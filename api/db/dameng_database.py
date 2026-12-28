@@ -1,5 +1,6 @@
 import logging
 import re
+from contextlib import contextmanager
 
 import peewee
 from peewee import (
@@ -47,6 +48,9 @@ class DamengDatabase(Database):
 
     param = "?"
 
+    # DaMeng has no ILIKE; map peewee's case-insensitive operators to LIKE.
+    operations = {"ILIKE": "LIKE"}
+
     field_types = {
         **peewee.FIELD,
         "AUTO": "INT IDENTITY(1, 1)",
@@ -90,7 +94,8 @@ class DamengDatabase(Database):
                     cursor.execute(f"SET SCHEMA {_quote_identifier(self._dm_schema)}")
                     cursor.close()
                 except Exception as exc:
-                    logger.debug("SET SCHEMA failed (ignored): %s", exc)
+                    conn.close()
+                    raise OperationalError(f"SET SCHEMA failed: {exc}") from exc
             return conn
         except Exception as exc:
             raise OperationalError(f"DaMeng connect failed: {exc}") from exc
@@ -189,12 +194,11 @@ class DamengDatabase(Database):
         return []
 
     def table_exists(self, table, schema=None):
-        table_names = self._table_candidates(table)
+        # Match the exact name: a same-named table stored with different case
+        # is NOT usable by the lowercase quoted identifiers peewee emits.
         cursor = self.execute_sql(
-            "SELECT COUNT(*) FROM ALL_TABLES WHERE OWNER = ? AND TABLE_NAME IN ({})".format(
-                ", ".join(["?"] * len(table_names))
-            ),
-            (self._owner(schema), *table_names),
+            "SELECT COUNT(*) FROM ALL_TABLES WHERE OWNER = ? AND TABLE_NAME = ?",
+            (self._owner(schema), table),
         )
         return cursor.fetchone()[0] > 0
 
@@ -226,20 +230,52 @@ class DamengDatabase(Database):
             )
         return None
 
+    @contextmanager
+    def connection_context(self):
+        opened = self.is_closed()
+        if opened:
+            self.connect()
+        try:
+            yield
+        finally:
+            if opened:
+                self.close()
+
     def begin(self):
-        # dmPython starts a transaction implicitly when autocommit is disabled.
-        pass
+        self.connection().autoCommit = False
+
+    def commit(self):
+        conn = self.connection()
+        conn.commit()
+        conn.autoCommit = True
+
+    def rollback(self):
+        conn = self.connection()
+        conn.rollback()
+        conn.autoCommit = True
 
     def get_binary_type(self):
         return bytes
 
     def extract_date(self, date_part, date_field):
-        return fn.EXTRACT(SQL(date_part.upper()), date_field)
+        return fn.EXTRACT(SQL(f"{date_part.upper()} FROM"), date_field)
 
     def truncate_date(self, date_part, date_field):
-        return fn.TRUNC(date_field, SQL("'%s'" % date_part.upper()))
+        # TRUNC(date, 'DAY') truncates to the start of the week on DaMeng;
+        # 'DD' is the start of the day.
+        part = "DD" if date_part.lower() == "day" else date_part.upper()
+        return fn.TRUNC(date_field, SQL("'%s'" % part))
 
 
 class PooledDamengDatabase(PooledDatabase, DamengDatabase):
     def _is_closed(self, conn):
         return DamengDatabase._is_closed(self, conn)
+
+
+@contextmanager
+def account_transaction(db):
+    if not isinstance(db, DamengDatabase):
+        yield
+        return
+    with db.connection_context(), db.transaction():
+        yield

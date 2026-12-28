@@ -1053,10 +1053,11 @@ class DocMetadataService:
                     logging.debug(f"[batch_update_metadata] Updating doc_id: {doc_id}, meta: {meta}")
                     # If metadata is empty, delete the row entirely instead of keeping empty metadata
                     if not meta:
-                        cls.delete_document_metadata(doc_id, skip_empty_check=True)
+                        success = cls.delete_document_metadata(doc_id, skip_empty_check=True)
                     else:
-                        cls.update_document_metadata(doc_id, meta)
-                    updated_docs += 1
+                        success = cls.update_document_metadata(doc_id, meta)
+                    if success:
+                        updated_docs += 1
 
             # Handle documents that don't have metadata rows yet
             # These documents weren't in the search results, so we need to insert new metadata for them
@@ -1067,9 +1068,7 @@ class DocMetadataService:
                     # Apply updates to create new metadata
                     meta = {}
                     _apply_updates(meta)
-                    if meta:
-                        # Only insert if there's actual metadata to add
-                        cls.update_document_metadata(doc_id, meta)
+                    if meta and cls.update_document_metadata(doc_id, meta):
                         updated_docs += 1
                         logging.debug(f"[batch_update_metadata] Inserted metadata for doc_id: {doc_id}, meta: {meta}")
 

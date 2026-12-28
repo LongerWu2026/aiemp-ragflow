@@ -24,7 +24,8 @@ from copy import deepcopy
 from peewee import SQL
 
 from api.db import UserTenantRole
-from api.db.db_models import init_database_tables as init_web_db, LLMFactories, LLM, TenantLLM
+from api.db.db_models import DB, init_database_tables as init_web_db, LLMFactories, LLM, TenantLLM
+from api.db.dameng_database import account_transaction
 from api.db.services import UserService
 from api.db.services.canvas_service import CanvasTemplateService
 from api.db.services.document_service import DocumentService
@@ -43,7 +44,10 @@ DEFAULT_SUPERUSER_NICKNAME = os.getenv("DEFAULT_SUPERUSER_NICKNAME", "admin")
 DEFAULT_SUPERUSER_EMAIL = os.getenv("DEFAULT_SUPERUSER_EMAIL", "admin@ragflow.io")
 DEFAULT_SUPERUSER_PASSWORD = os.getenv("DEFAULT_SUPERUSER_PASSWORD", "admin")
 
+@account_transaction(DB)
 def init_superuser(nickname=DEFAULT_SUPERUSER_NICKNAME, email=DEFAULT_SUPERUSER_EMAIL, password=DEFAULT_SUPERUSER_PASSWORD, role=UserTenantRole.OWNER):
+    if UserService.query(email=email):
+        return
     user_info = {
         "id": uuid.uuid1().hex,
         "password": encode_to_base64(password),
@@ -60,7 +64,8 @@ def init_superuser(nickname=DEFAULT_SUPERUSER_NICKNAME, email=DEFAULT_SUPERUSER_
         "embd_id": settings.EMBEDDING_MDL,
         "asr_id": settings.ASR_MDL,
         "parser_ids": settings.PARSERS,
-        "img2txt_id": settings.IMAGE2TEXT_MDL
+        "img2txt_id": settings.IMAGE2TEXT_MDL,
+        "rerank_id": settings.RERANK_MDL,
     }
     usr_tenant = {
         "tenant_id": user_info["id"],
@@ -80,19 +85,25 @@ def init_superuser(nickname=DEFAULT_SUPERUSER_NICKNAME, email=DEFAULT_SUPERUSER_
     logging.info(
         f"Super user initialized. email: {email},A default password has been set; changing the password after login is strongly recommended.")
 
-    chat_mdl = LLMBundle(tenant["id"], LLMType.CHAT, tenant["llm_id"])
-    msg = asyncio.run(chat_mdl.async_chat(system="", history=[{"role": "user", "content": "Hello!"}], gen_conf={}))
-    if msg.find("ERROR: ") == 0:
-        logging.error(
-            "'{}' doesn't work. {}".format(
-                tenant["llm_id"],
-                msg))
-    embd_mdl = LLMBundle(tenant["id"], LLMType.EMBEDDING, tenant["embd_id"])
-    v, c = embd_mdl.encode(["Hello!"])
-    if c == 0:
-        logging.error(
-            "'{}' doesn't work!".format(
-                tenant["embd_id"]))
+    if tenant["llm_id"]:
+        chat_mdl = LLMBundle(tenant["id"], LLMType.CHAT, tenant["llm_id"])
+        msg = asyncio.run(chat_mdl.async_chat(system="", history=[{"role": "user", "content": "Hello!"}], gen_conf={}))
+        if msg.find("ERROR: ") == 0:
+            logging.error(
+                "'{}' doesn't work. {}".format(
+                    tenant["llm_id"],
+                    msg))
+    else:
+        logging.warning("No default chat model configured, skip connectivity test.")
+    if tenant["embd_id"]:
+        embd_mdl = LLMBundle(tenant["id"], LLMType.EMBEDDING, tenant["embd_id"])
+        v, c = embd_mdl.encode(["Hello!"])
+        if c == 0:
+            logging.error(
+                "'{}' doesn't work!".format(
+                    tenant["embd_id"]))
+    else:
+        logging.warning("No default embedding model configured, skip connectivity test.")
 
 
 def init_llm_factory():
@@ -104,14 +115,14 @@ def init_llm_factory():
         try:
             LLMFactoriesService.save(**info)
         except Exception:
-            pass
+            logging.exception("Failed to init LLM factory %s", factory_llm_info.get("name"))
         LLMService.filter_delete([LLM.fid == factory_llm_info["name"]])
         for llm_info in llm_infos:
             llm_info["fid"] = factory_llm_info["name"]
             try:
                 LLMService.save(**llm_info)
             except Exception:
-                pass
+                logging.exception("Failed to init LLM %s/%s", llm_info.get("fid"), llm_info.get("llm_name"))
 
     LLMFactoriesService.filter_delete([(LLMFactories.name == "Local") | (LLMFactories.name == "novita.ai")])
     LLMService.filter_delete([LLM.fid == "Local"])
@@ -207,5 +218,6 @@ def init_table():
 
 
 if __name__ == '__main__':
+    settings.init_settings()
     init_web_db()
     init_web_data()

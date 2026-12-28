@@ -109,8 +109,18 @@ class SyncLogsService(CommonService):
         ]
         if not connector_id:
             fields.append(Connector.config)
-            
-        query = cls.model.select(*fields)\
+
+        database_type = os.getenv("DB_TYPE", "mysql").lower()
+        is_dameng = "dameng" in database_type
+        if is_dameng and not connector_id:
+            # DaMeng cannot DISTINCT/ORDER rows carrying TEXT/CLOB columns
+            # (connector.config, error traces). Deduplicate on scalar key
+            # columns first, then fetch the full rows by id.
+            dedup_fields = [f for f in fields if f is not Connector.config]
+        else:
+            dedup_fields = fields
+
+        query = cls.model.select(*dedup_fields)\
             .join(Connector, on=(cls.model.connector_id==Connector.id))\
             .join(Connector2Kb, on=(cls.model.kb_id==Connector2Kb.kb_id))\
             .join(Knowledgebase, on=(cls.model.kb_id==Knowledgebase.id))
@@ -118,11 +128,10 @@ class SyncLogsService(CommonService):
         if connector_id:
             query = query.where(cls.model.connector_id == connector_id)
         else:
-            database_type = os.getenv("DB_TYPE", "mysql").lower()
             if "postgres" in database_type:
                 refresh_cutoff = fn.NOW() - SQL("make_interval(mins => t2.refresh_freq)")
-            elif "dameng" in database_type:
-                refresh_cutoff = SQL('DATEADD(MINUTE, - "t2"."refresh_freq", NOW())')
+            elif is_dameng:
+                refresh_cutoff = fn.DATEADD(SQL("MINUTE"), 0 - Connector.refresh_freq, SQL("CURRENT_TIMESTAMP"))
             else:
                 refresh_cutoff = fn.NOW() - SQL("INTERVAL `t2`.`refresh_freq` MINUTE")
             query = query.where(
@@ -131,6 +140,26 @@ class SyncLogsService(CommonService):
                 cls.model.status == TaskStatus.SCHEDULE,
                 cls.model.update_date < refresh_cutoff
             )
+
+        if is_dameng and not connector_id:
+            # Keep the original DISTINCT semantics (incl. duplicate join rows)
+            # while only comparing scalar columns.
+            query = query.distinct()
+            rows = [row for row in query.dicts()]
+            total = len(rows)
+            rows.sort(key=lambda r: r.get("update_time") or 0, reverse=True)
+            if page_number:
+                rows = rows[(page_number - 1) * items_per_page: page_number * items_per_page]
+            ids = [r["id"] for r in rows]
+            if not ids:
+                return [], total
+            full_query = cls.model.select(*fields)\
+                .join(Connector, on=(cls.model.connector_id==Connector.id))\
+                .join(Connector2Kb, on=(cls.model.kb_id==Connector2Kb.kb_id))\
+                .join(Knowledgebase, on=(cls.model.kb_id==Knowledgebase.id))\
+                .where(cls.model.id.in_(ids))
+            full_rows = {r["id"]: r for r in full_query.dicts()}
+            return [full_rows[i] for i in ids if i in full_rows], total
 
         query = query.distinct().order_by(cls.model.update_time.desc())
         total = query.count()
@@ -230,7 +259,8 @@ class SyncLogsService(CommonService):
             
             # Set metadata if available for this document
             if doc["name"] in metadata_map:
-                DocMetadataService.update_document_metadata(doc["id"], metadata_map[doc["name"]])
+                if not DocMetadataService.update_document_metadata(doc["id"], metadata_map[doc["name"]]):
+                    errs.append(f"Metadata sync failed for document {doc['id']}")
             
             if not auto_parse or auto_parse == "0":
                 continue
