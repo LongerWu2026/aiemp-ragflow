@@ -44,6 +44,8 @@ jobs:
           file: ./Dockerfile.acr
           platforms: linux/amd64,linux/arm64
           push: true
+          provenance: false
+          sbom: false
           build-args: |
             NEED_MIRROR=0
             DEPS_IMAGE=${{ secrets.ACR_REGISTRY }}/longlong_wu/aiemp-ragflow-deps:v0.24.0-1
