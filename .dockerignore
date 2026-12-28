@@ -1,0 +1,14 @@
+# Keep .git for the builder's version calculation and keep downloaded deps.
+# Do not carry host-native packages or local development state into Linux images.
+.venv/
+.uv-bootstrap/
+.drivers/
+.qoder/
+**/node_modules/
+web/dist/
+**/__pycache__/
+.pytest_cache/
+docker/ragflow-logs/
+docker/data/
+.DS_Store
+**/.DS_Store
