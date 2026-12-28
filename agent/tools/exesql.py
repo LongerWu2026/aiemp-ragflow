@@ -23,6 +23,7 @@ import psycopg2
 import pyodbc
 from agent.tools.base import ToolParamBase, ToolBase, ToolMeta
 from common.connection_utils import timeout
+from common.sqlserver import sqlserver_odbc_driver
 
 
 class ExeSQLParam(ToolParamBase):
@@ -134,7 +135,7 @@ class ExeSQL(ToolBase, ABC):
                                   port=self._param.port, password=self._param.password)
         elif self._param.db_type == 'mssql':
             conn_str = (
-                    r'DRIVER={ODBC Driver 17 for SQL Server};'
+                    f'DRIVER={{{sqlserver_odbc_driver()}}};'
                     r'SERVER=' + self._param.host + ',' + str(self._param.port) + ';'
                     r'DATABASE=' + self._param.database + ';'
                     r'UID=' + self._param.username + ';'

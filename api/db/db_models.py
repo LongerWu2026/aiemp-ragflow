@@ -35,7 +35,7 @@ from playhouse.pool import PooledMySQLDatabase, PooledPostgresqlDatabase
 
 from api import utils
 from api.db import SerializedType
-from api.db.dameng_database import PooledDamengDatabase
+from api.db.dameng_database import PooledDamengDatabase, is_connection_error, is_duplicate_key_error, quote_identifier
 from api.utils.json_encode import json_dumps, json_loads
 from api.utils.configs import deserialize_b64, serialize_b64
 
@@ -198,7 +198,7 @@ class BaseModel(Model):
                         elif gt_value is not None:
                             filters.append(operator.attrgetter(attr_name)(cls) <= gt_value)
                 else:
-                    filters.append(operator.attrgetter(attr_name)(cls) << f_v)
+                    filters.append(operator.attrgetter(attr_name)(cls).in_(f_v))
             else:
                 filters.append(operator.attrgetter(attr_name)(cls) == f_v)
         if filters:
@@ -474,64 +474,35 @@ class RetryingPooledDamengDatabase(PooledDamengDatabase):
         self.retry_delay = kwargs.pop("retry_delay", 1)
         super().__init__(*args, **kwargs)
 
-    def execute_sql(self, sql, params=None, commit=True):
+    def execute_sql(self, sql, params=None, commit=None):
+        # Do not replay writes with an unknown commit result, or any statement
+        # inside a transaction. Safe reads can use a fresh connection.
+        safe_read = sql.lstrip().upper().startswith("SELECT ") and "FOR UPDATE" not in sql.upper()
         for attempt in range(self.max_retries + 1):
             try:
                 return super().execute_sql(sql, params, commit)
-            except (OperationalError, InterfaceError) as e:
-                error_messages = ["connection", "closed", "broken pipe", "lost", "not connected"]
-                should_retry = any(msg in str(e).lower() for msg in error_messages)
-                if should_retry and not self.in_transaction() and attempt < self.max_retries:
-                    logging.warning(
-                        f"Dameng connection issue (attempt {attempt+1}/{self.max_retries}): {e}"
-                    )
-                    self._handle_connection_loss()
-                    time.sleep(self.retry_delay * (2 ** attempt))
-                else:
-                    logging.error(f"Dameng execution failure: {e}")
+            except Exception as exc:
+                if not is_connection_error(exc) or self.in_transaction():
                     raise
-        return None
+                self._discard_connection()
+                if not safe_read or attempt == self.max_retries:
+                    raise
+                logging.warning("DaMeng read lost connection, retry %s/%s", attempt + 1, self.max_retries)
+                time.sleep(self.retry_delay * (2 ** attempt))
 
-    def _handle_connection_loss(self):
-        try:
-            if not self.is_closed():
-                try:
-                    self.rollback()
-                except Exception:
-                    pass
-                if hasattr(self, "manual_close"):
-                    self.manual_close()
-                else:
-                    self.close()
-        except Exception:
-            pass
-        try:
-            self.connect(reuse_if_open=True)
-        except Exception as e:
-            logging.error(f"Failed to reconnect to Dameng: {e}")
-            time.sleep(0.1)
-            try:
-                self.connect(reuse_if_open=True)
-            except Exception as e2:
-                logging.error(f"Failed to reconnect to Dameng on second attempt: {e2}")
-                raise
+    def _discard_connection(self):
+        if not self.is_closed():
+            self.manual_close()
 
     def begin(self):
         for attempt in range(self.max_retries + 1):
             try:
                 return super().begin()
-            except (OperationalError, InterfaceError) as e:
-                error_messages = ["connection", "closed", "broken pipe", "lost", "not connected"]
-                should_retry = any(msg in str(e).lower() for msg in error_messages)
-                if should_retry and attempt < self.max_retries:
-                    logging.warning(
-                        f"Dameng connection lost during transaction (attempt {attempt+1}/{self.max_retries})"
-                    )
-                    self._handle_connection_loss()
-                    time.sleep(self.retry_delay * (2 ** attempt))
-                else:
+            except Exception as exc:
+                if not is_connection_error(exc) or self.in_transaction() or attempt == self.max_retries:
                     raise
-        return None
+                self._discard_connection()
+                time.sleep(self.retry_delay * (2 ** attempt))
 
 
 class DamengMigrator(SchemaMigrator):
@@ -729,54 +700,73 @@ class MysqlDatabaseLock:
 
 
 class DamengDatabaseLock:
+    # The previous implementation created this unquoted (uppercase in Oracle
+    # mode) but looked it up as lowercase. Reuse the actual legacy table.
+    TABLE = "RAGFLOW_DB_LOCK"
+
     def __init__(self, lock_name, timeout=10, db=None):
         self.lock_name = lock_name
         self.timeout = int(timeout)
-        self.db = db if db else DB
-        self.txn = None
+        self.db = db if db is not None else DB
+        self.conn = None
 
     @with_retry(max_retries=3, retry_delay=1.0)
     def lock(self):
-        if not self.db.table_exists("ragflow_db_lock"):
-            try:
-                self.db.execute_sql(
-                    "CREATE TABLE ragflow_db_lock "
-                    "(lock_name VARCHAR(128) PRIMARY KEY, update_time BIGINT)"
-                )
-            except Exception as exc:
-                if not self.db.table_exists("ragflow_db_lock"):
-                    raise exc
-        self.txn = self.db.atomic()
-        self.txn.__enter__()
+        # A separate physical connection holds this row lock while other
+        # connections run DDL/DML, whose implicit commits cannot release it.
+        conn = self.db._connect_lock()
+        self.conn = conn
+        table = quote_identifier(self.TABLE)
+        key = quote_identifier("LOCK_NAME")
+        cur = None
         try:
-            try:
-                self.db.execute_sql(
-                    "INSERT INTO ragflow_db_lock(lock_name, update_time) VALUES(?, ?)",
-                    (self.lock_name, current_timestamp()),
-                )
-            except Exception as exc:
-                if not any(token in str(exc).lower() for token in ["duplicate", "unique", "重复", "唯一", "已存在"]):
-                    raise
+            conn.autoCommit = True
+            cur = conn.cursor()
+            def table_exists():
+                cur.execute("SELECT COUNT(*) FROM ALL_TABLES WHERE OWNER = ? AND TABLE_NAME = ?", (self.db._owner(), self.TABLE))
+                return cur.fetchone()[0] > 0
 
-            wait_clause = "NOWAIT" if self.timeout <= 0 else f"WAIT {self.timeout}"
-            cursor = self.db.execute_sql(
-                f"SELECT lock_name FROM ragflow_db_lock WHERE lock_name = ? FOR UPDATE {wait_clause}",
-                (self.lock_name,),
-            )
-            ret = cursor.fetchone()
-            if not ret:
-                raise Exception(f"failed to acquire dameng lock {self.lock_name}")
+            if not table_exists():
+                try:
+                    cur.execute(f'CREATE TABLE {table} ({key} VARCHAR(128) PRIMARY KEY, "UPDATE_TIME" BIGINT)')
+                except Exception:
+                    if not table_exists():
+                        raise
+
+            cur.execute(f"SELECT COUNT(*) FROM {table} WHERE {key} = ?", (self.lock_name,))
+            if not cur.fetchone()[0]:
+                try:
+                    cur.execute(f'INSERT INTO {table}({key}, "UPDATE_TIME") VALUES(?, ?)', (self.lock_name, current_timestamp()))
+                except Exception as exc:
+                    if not is_duplicate_key_error(exc):
+                        raise
+
+            conn.autoCommit = False
+            wait = "NOWAIT" if self.timeout <= 0 else f"WAIT {self.timeout}"
+            cur.execute(f"SELECT {key} FROM {table} WHERE {key} = ? FOR UPDATE {wait}", (self.lock_name,))
+            if not cur.fetchone():
+                raise OperationalError(f"Failed to acquire DaMeng lock {self.lock_name}")
             return True
-        except Exception:
-            if self.txn:
-                self.txn.__exit__(*sys.exc_info())
-                self.txn = None
+        except BaseException:
+            try:
+                self.unlock()
+            except Exception:
+                logging.exception("Failed to close DaMeng lock connection")
             raise
+        finally:
+            if cur is not None:
+                try:
+                    cur.close()
+                except Exception:
+                    pass
 
     def unlock(self):
-        if self.txn:
-            self.txn.__exit__(None, None, None)
-            self.txn = None
+        conn, self.conn = self.conn, None
+        if conn is not None:
+            try:
+                conn.rollback()
+            finally:
+                conn.close()
 
     def __enter__(self):
         if isinstance(self.db, PooledDamengDatabase):
@@ -785,16 +775,19 @@ class DamengDatabaseLock:
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         if isinstance(self.db, PooledDamengDatabase):
-            if self.txn:
-                self.txn.__exit__(exc_type, exc_val, exc_tb)
-                self.txn = None
+            try:
+                self.unlock()
+            except Exception:
+                if exc_type is None:
+                    raise
+                logging.exception("Failed to release DaMeng lock after application error")
 
     def __call__(self, func):
         @wraps(func)
         def magic(*args, **kwargs):
-            with self:
+            # The decorator is shared between threads; never share its connection.
+            with type(self)(self.lock_name, self.timeout, self.db):
                 return func(*args, **kwargs)
-
         return magic
 
 
@@ -829,6 +822,16 @@ def init_database_tables(alter_fields=[]):
     table_objs = []
     create_failed_list = []
     created_tables = []
+    # Compare actual dictionary names before creating quoted lowercase tables,
+    # so an older uppercase-only schema cannot silently turn into an empty one.
+    if isinstance(DB, PooledDamengDatabase):
+        names = set(DB.get_tables())
+        for _, obj in members:
+            if obj != DataBaseModel and issubclass(obj, DataBaseModel):
+                table = obj._meta.table_name
+                variants = [n for n in names if n.casefold() == table.casefold() and n != table]
+                if variants:
+                    raise RuntimeError(f"DaMeng table case mismatch for {table}: {variants}; migrate existing data explicitly")
     for name, obj in members:
         if obj != DataBaseModel and issubclass(obj, DataBaseModel):
             table_objs.append(obj)
@@ -910,27 +913,31 @@ class DamengEmptyString:
         return super().__ne__(other)
 
     def _in_with_empty(self, values, negate):
-        values = list(values)
         rest = [v for v in values if v != ""]
-        empty_pred = self.is_null(not negate)
-        if not rest:
-            return empty_pred
-        in_pred = Expression(self, OP.NOT_IN if negate else OP.IN, rest)
-        return Expression(empty_pred, OP.AND if negate else OP.OR, in_pred, flat=True)
+        empty = len(rest) != len(values)
+        if empty:
+            empty_pred = self.is_null(not negate)
+            if not rest:
+                return empty_pred
+            in_pred = Expression(self, OP.NOT_IN if negate else OP.IN, rest)
+            return Expression(empty_pred, OP.AND if negate else OP.OR, in_pred)
+        if negate and values and None not in values:
+            # In MySQL the logical empty string is different from all nonempty values.
+            return Expression(self.is_null(), OP.OR, Expression(self, OP.NOT_IN, rest))
+        return Expression(self, OP.NOT_IN if negate else OP.IN, values)
 
-    def in_(self, *values):
-        if len(values) == 1 and isinstance(values[0], (list, tuple, set, frozenset)):
-            values = tuple(values[0])
-        if self.null and any(isinstance(v, str) and v == "" for v in values):
-            return self._in_with_empty(values, negate=False)
+    def in_(self, values):
+        if self.null and isinstance(values, (list, tuple, set, frozenset)):
+            return self._in_with_empty(list(values), negate=False)
         return super().in_(values)
 
-    def not_in(self, *values):
-        if len(values) == 1 and isinstance(values[0], (list, tuple, set, frozenset)):
-            values = tuple(values[0])
-        if self.null and any(isinstance(v, str) and v == "" for v in values):
-            return self._in_with_empty(values, negate=True)
+    def not_in(self, values):
+        if self.null and isinstance(values, (list, tuple, set, frozenset)):
+            return self._in_with_empty(list(values), negate=True)
         return super().not_in(values)
+
+    def __lshift__(self, values):
+        return self.in_(values)
 
     def __init__(self, **kwargs):
         super().__init__(null=isinstance(DB, PooledDamengDatabase), **kwargs)
@@ -1034,11 +1041,18 @@ class LLM(DataBaseModel):
         db_table = "llm"
 
 
+class RequiredModelNameField(CharField):
+    def db_value(self, value):
+        if isinstance(DB, PooledDamengDatabase) and (value is None or not str(value).strip()):
+            raise ValueError("A nonempty model name is required for DaMeng TenantLLM")
+        return super().db_value(value)
+
+
 class TenantLLM(DataBaseModel):
     tenant_id = CharField(max_length=32, null=False, index=True)
     llm_factory = CharField(max_length=128, null=False, help_text="LLM factory name", index=True)
     model_type = CharField(max_length=128, null=True, help_text="LLM, Text Embedding, Image2Text, ASR", index=True)
-    llm_name = EmptyCharField(max_length=128, help_text="LLM name", default="", index=True)
+    llm_name = RequiredModelNameField(max_length=128, help_text="LLM name", default="", index=True)
     api_key = TextField(null=True, help_text="API KEY")
     api_base = CharField(max_length=255, null=True, help_text="API Base")
     max_tokens = IntegerField(default=8192, index=True)
@@ -1587,6 +1601,12 @@ def alter_db_rename_column(migrator, table_name, old_column_name, new_column_nam
         pass
 
 def migrate_db():
+    if isinstance(DB, PooledDamengDatabase):
+        from api.db.dameng_schema import migrate_schema
+        model_classes = [obj for _, obj in inspect.getmembers(sys.modules[__name__], inspect.isclass)
+                         if obj is not DataBaseModel and issubclass(obj, DataBaseModel)]
+        migrate_schema(DB, model_classes)
+        return
     logging.disable(logging.ERROR)
     migrator = DatabaseMigrator[settings.DATABASE_TYPE.upper()].value(DB)
     alter_db_add_column(migrator, "file", "source_type", CharField(max_length=128, null=False, default="", help_text="where dose this document come from", index=True))

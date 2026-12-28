@@ -14,6 +14,7 @@
 #  limitations under the License.
 #
 from datetime import datetime
+from functools import wraps
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 import peewee
 from peewee import InterfaceError, OperationalError
@@ -33,7 +34,13 @@ def retry_db_operation(func):
     )
     def wrapper(*args, **kwargs):
         return func(*args, **kwargs)
-    return wrapper
+
+    @wraps(func)
+    def without_ambiguous_dameng_write_retries(*args, **kwargs):
+        if isinstance(DB, DamengDatabase):
+            return func(*args, **kwargs)
+        return wrapper(*args, **kwargs)
+    return without_ambiguous_dameng_write_retries
 
 class CommonService:
     """Base service class that provides common database operations.
@@ -193,7 +200,7 @@ class CommonService:
         """
         current_ts = current_timestamp()
         current_datetime = datetime_format(datetime.now())
-        with DB.transaction() if isinstance(DB, DamengDatabase) else DB.atomic():
+        with DB.atomic():
             for d in data_list:
                 d["create_time"] = current_ts
                 d["create_date"] = current_datetime

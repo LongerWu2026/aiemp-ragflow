@@ -38,6 +38,8 @@ from flask import json
 
 from api.utils.common import hash128
 from api.db.services.connector_service import ConnectorService, SyncLogsService
+from api.db.dameng_database import DamengDatabase, is_connection_error
+from api.db.db_models import DB
 from api.db.services.knowledgebase_service import KnowledgebaseService
 from common import settings
 from common.config_utils import show_configs
@@ -1321,14 +1323,18 @@ func_factory = {
 async def dispatch_tasks():
     while True:
         try:
-            list(SyncLogsService.list_sync_tasks()[0])
+            pending_tasks, _ = SyncLogsService.list_sync_tasks()
             break
         except Exception as e:
+            if isinstance(DB, DamengDatabase) and not is_connection_error(e):
+                # SQL/schema errors are not transient startup availability.
+                logging.exception("DaMeng failed to list synchronization tasks")
+                raise
             logging.warning(f"DB is not ready yet: {e}")
             await asyncio.sleep(3)
 
     tasks = []
-    for task in SyncLogsService.list_sync_tasks()[0]:
+    for task in pending_tasks:
         if task["poll_range_start"]:
             task["poll_range_start"] = task["poll_range_start"].astimezone(timezone.utc)
         if task["poll_range_end"]:

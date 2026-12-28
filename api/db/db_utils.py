@@ -20,27 +20,12 @@ from playhouse.pool import PooledMySQLDatabase
 
 from common.time_utils import current_timestamp, timestamp_to_date
 
-from api.db.dameng_database import PooledDamengDatabase
+from api.db.dameng_database import PooledDamengDatabase, is_duplicate_key_error
 from api.db.db_models import DB, DataBaseModel
 
 
 def _is_duplicate_key_error(exc):
-    message = str(exc).lower()
-    return any(
-        token in message
-        for token in (
-            "duplicate",
-            "unique constraint",
-            "unique index",
-            "违反唯一",
-            "唯一性约束",
-            "duplicate entry",
-            "duplicate key",
-            "-6602",
-            "-6603",
-        )
-    )
-
+    return is_duplicate_key_error(exc)
 
 def _primary_key_filter(model, row):
     primary_key = model._meta.primary_key
@@ -64,8 +49,17 @@ def _dameng_insert_or_update(model, rows, preserve):
             update_data = {key: row[key] for key in preserve if key in row}
             for key in getattr(model._meta.primary_key, "field_names", [model._meta.primary_key.name]):
                 update_data.pop(key, None)
+            key_filter = _primary_key_filter(model, row)
             if update_data:
-                model.update(update_data).where(_primary_key_filter(model, row)).execute()
+                affected = model.update(update_data).where(key_filter).execute()
+                if affected == 1:
+                    continue
+                if affected not in (0, -1):
+                    raise RuntimeError(f"Unexpected upsert row count: {affected}")
+            # A conflict on a different unique key must never look like success.
+            # Some drivers report zero for an unchanged matching row.
+            if not model.select().where(key_filter).exists():
+                raise
 
 
 @DB.connection_context()
@@ -73,7 +67,11 @@ def bulk_insert_into_db(model, data_source, replace_on_conflict=False):
     if not data_source:
         return
 
-    DB.create_tables([model])
+    # DM DDL commits a transaction even when the table already exists.
+    if not isinstance(DB, PooledDamengDatabase) or not model.table_exists():
+        if isinstance(DB, PooledDamengDatabase) and DB.in_transaction():
+            raise RuntimeError(f"Missing DaMeng table {model._meta.table_name}; run schema initialization first")
+        DB.create_tables([model])
 
     for i, data in enumerate(data_source):
         current_time = current_timestamp() + i
@@ -94,12 +92,9 @@ def bulk_insert_into_db(model, data_source, replace_on_conflict=False):
             query = model.insert_many(rows)
             if replace_on_conflict:
                 if isinstance(DB, PooledDamengDatabase):
-                    try:
-                        query.execute()
-                    except Exception as exc:
-                        if not _is_duplicate_key_error(exc):
-                            raise
-                        _dameng_insert_or_update(model, rows, preserve)
+                    # Per-row conflict handling avoids partially applied bulk
+                    # statements on drivers with differing batch semantics.
+                    _dameng_insert_or_update(model, rows, preserve)
                     continue
                 elif isinstance(DB, PooledMySQLDatabase):
                     query = query.on_conflict(preserve=preserve)

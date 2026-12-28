@@ -7,6 +7,28 @@ ARG DEPS_IMAGE=infiniflow/ragflow_deps@sha256:952e485d8ef142f7030a6b13d99583cf45
 ARG DEPS_PLATFORM=linux/amd64
 FROM --platform=$DEPS_PLATFORM ${DEPS_IMAGE} AS ragflow_deps
 
+# Browser assets are architecture-neutral. Build on the native runner once;
+# both target-platform images consume only dist (not native node_modules).
+FROM --platform=$BUILDPLATFORM node:20-bookworm-slim@sha256:2cf067cfed83d5ea958367df9f966191a942351a2df77d6f0193e162b5febfc0 AS frontend
+ARG BUILDARCH
+ARG NEED_MIRROR=0
+WORKDIR /ragflow/web
+ENV HUSKY=0 NODE_OPTIONS=--max-old-space-size=4096
+COPY web/package.json web/package-lock.json web/.npmrc ./
+RUN --mount=type=cache,id=ragflow_npm-native-${BUILDARCH},target=/root/.npm,sharing=locked \
+    set -e; \
+    if [ "$NEED_MIRROR" == "1" ]; then \
+        registry="https://registry.npmmirror.com/"; \
+        sed -i 's|https://registry.npmjs.org/|https://registry.npmmirror.com/|g' package-lock.json; \
+    else \
+        registry="https://registry.npmjs.org/"; \
+        sed -i 's|https://registry.npmmirror.com/|https://registry.npmjs.org/|g' package-lock.json; \
+    fi; \
+    npm ci --no-audit --no-fund --registry="$registry"
+COPY web ./
+COPY docs /ragflow/docs
+RUN npm run build && test -s dist/index.html
+
 FROM ubuntu:24.04 AS base
 USER root
 SHELL ["/bin/bash", "-c"]
@@ -179,20 +201,6 @@ RUN --mount=type=cache,id=ragflow_uv-${TARGETARCH},target=/root/.cache/uv,sharin
     # Ensure pip is available in the venv for runtime package installation (fixes #12651)
     .venv/bin/python3 -m ensurepip --upgrade
 
-COPY web web
-COPY docs docs
-RUN --mount=type=cache,id=ragflow_npm-${TARGETARCH},target=/root/.npm,sharing=locked \
-    set -e; \
-    export NODE_OPTIONS="--max-old-space-size=4096"; \
-    cd web; \
-    if [ "$NEED_MIRROR" == "1" ]; then \
-        registry="https://registry.npmmirror.com/"; \
-        sed -i 's|https://registry.npmjs.org/|https://registry.npmmirror.com/|g' package-lock.json; \
-    else \
-        registry="https://registry.npmjs.org/"; \
-        sed -i 's|https://registry.npmmirror.com/|https://registry.npmjs.org/|g' package-lock.json; \
-    fi; \
-    npm ci --no-audit --no-fund --registry="$registry" && npm run build
 
 COPY .git /ragflow/.git
 
@@ -232,7 +240,7 @@ COPY docker/entrypoint.sh ./
 RUN chmod +x ./entrypoint*.sh
 
 # Copy compiled web pages
-COPY --from=builder /ragflow/web/dist /ragflow/web/dist
+COPY --from=frontend /ragflow/web/dist /ragflow/web/dist
 
 COPY --from=builder /ragflow/VERSION /ragflow/VERSION
 

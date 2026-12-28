@@ -16,6 +16,14 @@ pytestmark = [
 ]
 
 
+class LocalLockCursor(sqlite3.Cursor):
+    def execute(self, sql, params=()):
+        if "ALL_TABLES" in sql:
+            return super().execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?", (params[1],))
+        sql = re.sub(r" FOR UPDATE( WAIT \d+| NOWAIT)?", "", sql)
+        return super().execute(sql, params)
+
+
 class LocalConnection(sqlite3.Connection):
     @property
     def autoCommit(self):
@@ -32,6 +40,10 @@ def local_db(monkeypatch, tmp_path):
     path = tmp_path / "flow.db"
     monkeypatch.setattr(db, "_connect", lambda: sqlite3.connect(path, factory=LocalConnection, isolation_level=None))
     monkeypatch.setattr(db, "_close", lambda conn: conn.close())
+    class LocalLockConnection(LocalConnection):
+        def cursor(self):
+            return super().cursor(factory=LocalLockCursor)
+    monkeypatch.setattr(db, "_connect_lock", lambda: sqlite3.connect(path, factory=LocalLockConnection, isolation_level=None))
     original_execute_sql = db.execute_sql
     original_table_exists = db.table_exists
 
@@ -147,7 +159,7 @@ def test_oracle_empty_predicates(local_db):
     assert {row.id for row in models.Tenant.select().where(models.Tenant.llm_id.in_(["", "chat"]))} == {"empty", "configured"}
     assert [row.id for row in models.Tenant.select().where(models.Tenant.llm_id.in_([""]))] == ["empty"]
     assert [row.id for row in models.Tenant.select().where(models.Tenant.llm_id.not_in(["", "chat"]))] == []
-    assert [row.id for row in models.Tenant.select().where(models.Tenant.llm_id.not_in(["chat"]))] == []
+    assert [row.id for row in models.Tenant.select().where(models.Tenant.llm_id.not_in(["chat"]))] == ["empty"]
 
 
 def test_default_admin_on_empty_schema(local_db, monkeypatch):
@@ -265,6 +277,9 @@ def test_sync_tasks_listing(local_db, monkeypatch):
                             config={"bucket": "b"}, refresh_freq=1, status=TaskStatus.SCHEDULE)
     models.Connector2Kb.create(id="link1", connector_id="c1", kb_id="kb", auto_parse="1")
     models.Connector2Kb.create(id="link2", connector_id="c1", kb_id="kb", auto_parse="1")
+    models.Connector.create(id="c2", tenant_id="t", name="other", source="s3", input_type=InputType.POLL,
+                            config={"bucket": "other"}, refresh_freq=1, status=TaskStatus.SCHEDULE)
+    models.Connector2Kb.create(id="other-link", connector_id="c2", kb_id="kb", auto_parse="0")
     models.Knowledgebase.create(id="kb", tenant_id="t", created_by="u", name="docs", embd_id="")
     models.SyncLogs.create(id="s1", connector_id="c1", kb_id="kb", status=TaskStatus.SCHEDULE)
     models.SyncLogs.create(id="s2", connector_id="c1", kb_id="kb", status=TaskStatus.SCHEDULE)
@@ -274,6 +289,34 @@ def test_sync_tasks_listing(local_db, monkeypatch):
     rows, total = SyncLogsService.list_sync_tasks()
     assert total == 2 and len(rows) == 2
     assert {r["id"] for r in rows} == {"s1", "s2"}
-    assert all(r["config"] == {"bucket": "b"} for r in rows)
+    assert all(r["config"] == {"bucket": "b"} and r["auto_parse"] == "1" for r in rows)
+    by_connector, count = SyncLogsService.list_sync_tasks(connector_id="c1", page_number=1, items_per_page=1)
+    assert count == 2 and len(by_connector) == 1 and by_connector[0]["auto_parse"] == "1"
     page, total = SyncLogsService.list_sync_tasks(page_number=1, items_per_page=1)
     assert total == 2 and len(page) == 1
+
+
+def test_startup_lock_reused_on_second_init(local_db, monkeypatch):
+    db = models.DB
+    migrate = Mock()
+    monkeypatch.setattr(models, "migrate_db", migrate)
+    models.init_database_tables()
+    models.init_database_tables()
+    assert db._sqlite_table_exists("RAGFLOW_DB_LOCK")
+    assert not db._sqlite_table_exists("ragflow_db_lock")
+    assert migrate.call_count == 2
+
+
+def test_large_payload_roundtrip_and_nested_transactions(local_db):
+    db = models.DB
+    payload = "测试" * 40000
+    with db.atomic():
+        models.SyncLogs.create(id="big", connector_id="c", kb_id="kb", status="1", full_exception_trace=payload)
+        with pytest.raises(RuntimeError):
+            with db.atomic():
+                models.SyncLogs.create(id="rolled-back", connector_id="c", kb_id="kb", status="1")
+                raise RuntimeError("undo nested")
+        models.Connector.create(id="huge-config", tenant_id="t", source="s3", name="s", input_type="poll", config={"text": payload})
+    assert models.SyncLogs.get_by_id("big").full_exception_trace == payload
+    assert models.Connector.get_by_id("huge-config").config == {"text": payload}
+    assert not models.SyncLogs.select().where(models.SyncLogs.id == "rolled-back").exists()

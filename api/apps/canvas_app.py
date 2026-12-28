@@ -29,6 +29,7 @@ from api.db.services.task_service import queue_dataflow, CANVAS_DEBUG_DOC_ID, Ta
 from api.db.services.user_service import TenantService
 from api.db.services.user_canvas_version import UserCanvasVersionService
 from common.constants import RetCode
+from common.sqlserver import sqlserver_odbc_driver
 from common.misc_utils import get_uuid, thread_pool_exec
 from api.utils.api_utils import (
     get_json_result,
@@ -384,7 +385,7 @@ async def test_db_connect():
         elif req["db_type"] == 'mssql':
             import pyodbc
             connection_string = (
-                f"DRIVER={{ODBC Driver 17 for SQL Server}};"
+                f"DRIVER={{{sqlserver_odbc_driver()}}};"
                 f"SERVER={req['host']},{req['port']};"
                 f"DATABASE={req['database']};"
                 f"UID={req['username']};"

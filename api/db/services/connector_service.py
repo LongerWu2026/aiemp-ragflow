@@ -15,19 +15,20 @@
 #
 import logging
 from datetime import datetime
-import os
 from typing import Tuple, List
 
 from anthropic import BaseModel
 from peewee import SQL, fn
 
 from api.db import InputType
-from api.db.db_models import Connector, SyncLogs, Connector2Kb, Knowledgebase
+from api.db.db_models import DB, Connector, SyncLogs, Connector2Kb, Knowledgebase
+from api.db.dameng_database import DamengDatabase
 from api.db.services.common_service import CommonService
 from api.db.services.document_service import DocumentService
 from api.db.services.document_service import DocMetadataService
 from common.misc_utils import get_uuid
 from common.constants import TaskStatus
+from common import settings
 from common.time_utils import current_timestamp, timestamp_to_date
 
 class ConnectorService(CommonService):
@@ -84,88 +85,56 @@ class SyncLogsService(CommonService):
 
     @classmethod
     def list_sync_tasks(cls, connector_id=None, page_number=None, items_per_page=15) -> Tuple[List[dict], int]:
+        # Match both foreign keys. Duplicate legacy links must not multiply
+        # task rows; prefer the latest setting for the exact connector/KB pair.
+        link = (Connector2Kb.select(Connector2Kb.auto_parse)
+                .where((Connector2Kb.connector_id == cls.model.connector_id) &
+                       (Connector2Kb.kb_id == cls.model.kb_id)))
+        auto_parse = link.order_by(Connector2Kb.update_time.desc(), Connector2Kb.id.desc()).limit(1).alias("auto_parse")
         fields = [
-            cls.model.id,
-            cls.model.connector_id,
-            cls.model.kb_id,
-            cls.model.update_date,
-            cls.model.poll_range_start,
-            cls.model.poll_range_end,
-            cls.model.new_docs_indexed,
-            cls.model.total_docs_indexed,
-            cls.model.error_msg,
-            cls.model.full_exception_trace,
-            cls.model.error_count,
-            Connector.name,
-            Connector.source,
-            Connector.tenant_id,
-            Connector.timeout_secs,
-            Knowledgebase.name.alias("kb_name"),
-            Knowledgebase.avatar.alias("kb_avatar"),
-            Connector2Kb.auto_parse,
-            cls.model.from_beginning.alias("reindex"),
-            cls.model.status,
-            cls.model.update_time
+            cls.model.id, cls.model.connector_id, cls.model.kb_id,
+            cls.model.update_date, cls.model.poll_range_start, cls.model.poll_range_end,
+            cls.model.new_docs_indexed, cls.model.total_docs_indexed, cls.model.error_msg,
+            cls.model.full_exception_trace, cls.model.error_count, Connector.name,
+            Connector.source, Connector.tenant_id, Connector.timeout_secs,
+            Knowledgebase.name.alias("kb_name"), Knowledgebase.avatar.alias("kb_avatar"),
+            auto_parse, cls.model.from_beginning.alias("reindex"), cls.model.status,
+            cls.model.update_time,
         ]
         if not connector_id:
             fields.append(Connector.config)
 
-        database_type = os.getenv("DB_TYPE", "mysql").lower()
-        is_dameng = "dameng" in database_type
-        if is_dameng and not connector_id:
-            # DaMeng cannot DISTINCT/ORDER rows carrying TEXT/CLOB columns
-            # (connector.config, error traces). Deduplicate on scalar key
-            # columns first, then fetch the full rows by id.
-            dedup_fields = [f for f in fields if f is not Connector.config]
-        else:
-            dedup_fields = fields
-
-        query = cls.model.select(*dedup_fields)\
-            .join(Connector, on=(cls.model.connector_id==Connector.id))\
-            .join(Connector2Kb, on=(cls.model.kb_id==Connector2Kb.kb_id))\
-            .join(Knowledgebase, on=(cls.model.kb_id==Knowledgebase.id))
-
+        # IDs and scalar joins only in the count/page query. No DISTINCT or
+        # GROUP BY over TEXT/CLOB, and no fetching every task to count in Python.
+        base = (cls.model.select(cls.model.id)
+                .join(Connector, on=(cls.model.connector_id == Connector.id))
+                .join(Knowledgebase, on=(cls.model.kb_id == Knowledgebase.id))
+                .where(fn.EXISTS(link.select(SQL("1")))))
         if connector_id:
-            query = query.where(cls.model.connector_id == connector_id)
+            base = base.where(cls.model.connector_id == connector_id)
         else:
-            if "postgres" in database_type:
-                refresh_cutoff = fn.NOW() - SQL("make_interval(mins => t2.refresh_freq)")
-            elif is_dameng:
-                refresh_cutoff = fn.DATEADD(SQL("MINUTE"), 0 - Connector.refresh_freq, SQL("CURRENT_TIMESTAMP"))
+            if "postgres" in settings.DATABASE_TYPE.lower():
+                cutoff = fn.NOW() - SQL("make_interval(mins => t2.refresh_freq)")
+            elif isinstance(DB, DamengDatabase):
+                cutoff = fn.DATEADD(SQL("MINUTE"), 0 - Connector.refresh_freq, SQL("CURRENT_TIMESTAMP"))
             else:
-                refresh_cutoff = fn.NOW() - SQL("INTERVAL `t2`.`refresh_freq` MINUTE")
-            query = query.where(
-                Connector.input_type == InputType.POLL,
-                Connector.status == TaskStatus.SCHEDULE,
-                cls.model.status == TaskStatus.SCHEDULE,
-                cls.model.update_date < refresh_cutoff
+                cutoff = fn.NOW() - SQL("INTERVAL `t2`.`refresh_freq` MINUTE")
+            base = base.where(
+                Connector.input_type == InputType.POLL, Connector.status == TaskStatus.SCHEDULE,
+                cls.model.status == TaskStatus.SCHEDULE, cls.model.update_date < cutoff,
             )
-
-        if is_dameng and not connector_id:
-            # Keep the original DISTINCT semantics (incl. duplicate join rows)
-            # while only comparing scalar columns.
-            query = query.distinct()
-            rows = [row for row in query.dicts()]
-            total = len(rows)
-            rows.sort(key=lambda r: r.get("update_time") or 0, reverse=True)
-            if page_number:
-                rows = rows[(page_number - 1) * items_per_page: page_number * items_per_page]
-            ids = [r["id"] for r in rows]
-            if not ids:
-                return [], total
-            full_query = cls.model.select(*fields)\
-                .join(Connector, on=(cls.model.connector_id==Connector.id))\
-                .join(Connector2Kb, on=(cls.model.kb_id==Connector2Kb.kb_id))\
-                .join(Knowledgebase, on=(cls.model.kb_id==Knowledgebase.id))\
-                .where(cls.model.id.in_(ids))
-            full_rows = {r["id"]: r for r in full_query.dicts()}
-            return [full_rows[i] for i in ids if i in full_rows], total
-
-        query = query.distinct().order_by(cls.model.update_time.desc())
-        total = query.count()
+        base = base.order_by(cls.model.update_time.desc(), cls.model.id.desc())
+        total = base.count()
         if page_number:
-            query = query.paginate(page_number, items_per_page)
-
+            ids = [row.id for row in base.paginate(page_number, items_per_page)]
+            # Avoid MySQL's LIMIT-in-IN-subquery restriction and DM's IN size
+            # limits; only the requested page IDs are ever materialized.
+            rows = {}
+            for offset in range(0, len(ids), 500):
+                detail = base.select(*fields).where(cls.model.id.in_(ids[offset:offset + 500]))
+                rows.update((row["id"], row) for row in detail.dicts())
+            return [rows[key] for key in ids if key in rows], total
+        query = base.select(*fields)
         return list(query.dicts()), total
 
     @classmethod

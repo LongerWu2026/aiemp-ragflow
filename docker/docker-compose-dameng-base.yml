@@ -1,0 +1,5 @@
+# Applies only to the optional DaMeng Compose entry. No MySQL dependency.
+services:
+  mysql:
+    image: mysql:8.0.39
+    profiles: [mysql-only]

@@ -1,10 +1,16 @@
 import logging
 import re
+from dataclasses import dataclass
 from contextlib import contextmanager
 
 import peewee
 from peewee import (
     ColumnMetadata,
+    Context,
+    Expression,
+    NodeList,
+    OP,
+    Value,
     Database,
     ImproperlyConfigured,
     IndexMetadata,
@@ -19,10 +25,14 @@ logger = logging.getLogger(__name__)
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
-def _quote_identifier(identifier):
+def quote_identifier(identifier):
     if not _IDENTIFIER_RE.match(identifier or ""):
         raise OperationalError(f"Invalid DaMeng identifier: {identifier!r}")
-    return f'"{identifier.upper()}"'
+    return f'"{identifier}"'
+
+
+def _quote_identifier(identifier):
+    return quote_identifier(identifier.upper())
 
 
 def _require_dmPython():
@@ -37,6 +47,59 @@ def _require_dmPython():
         ) from e
 
 
+def dameng_error_code(exc):
+    """dmPython errors typically carry [CODE:-NNNN], not an integer arg."""
+    for value in getattr(exc, "args", ()):
+        if isinstance(value, int):
+            return value if value < 0 else -value
+    match = re.search(r"(?:\[CODE:\s*|\bError\s+|\[)\-([0-9]{4,6})\b", str(exc), re.I)
+    return -int(match.group(1)) if match else None
+
+
+def is_connection_error(exc):
+    code = dameng_error_code(exc)
+    if code is not None:
+        return code in {-6001, -70019, -70028}
+    message = str(exc).lower()
+    return any(token in message for token in (
+        "connection closed", "connection is closed", "connection lost", "connection reset",
+        "server closed", "broken pipe", "not connected", "communication error",
+        "网络通讯失败", "网络通信异常", "连接已关闭", "连接断开",
+    )) or bool(re.search(r"\b08[0-9a-z]{3}\b", message))
+
+
+def is_duplicate_key_error(exc):
+    code = dameng_error_code(exc)
+    if code is not None:
+        return code in {-6602, -6625}
+    message = str(exc).lower()
+    return any(token in message for token in (
+        "duplicate entry", "duplicate key", "unique constraint", "unique index", "违反唯一", "唯一性约束",
+    ))
+
+
+@dataclass(frozen=True)
+class DamengColumn:
+    name: str
+    data_type: str
+    nullable: bool
+    length: int | None
+
+
+class DamengContext(Context):
+    def sql(self, obj):
+        # Peewee contains/startswith/endswith emits ILIKE. Oracle mode LIKE
+        # is case-sensitive; fold both operands, retaining the ESCAPE clause.
+        if isinstance(obj, Expression) and obj.op == OP.ILIKE:
+            rhs = obj.rhs
+            if isinstance(rhs, NodeList) and len(rhs.nodes) == 3 and isinstance(rhs.nodes[1], SQL) and rhs.nodes[1].sql == "ESCAPE":
+                rhs = NodeList((fn.LOWER(rhs.nodes[0]), *rhs.nodes[1:]))
+            else:
+                rhs = fn.LOWER(rhs if isinstance(rhs, peewee.Node) else Value(rhs, converter=False))
+            obj = Expression(fn.LOWER(obj.lhs), OP.LIKE, rhs, flat=obj.flat)
+        return super().sql(obj)
+
+
 class DamengDatabase(Database):
     """
     Peewee database backend for DaMeng using dmPython.
@@ -48,8 +111,10 @@ class DamengDatabase(Database):
 
     param = "?"
 
-    # DaMeng has no ILIKE; map peewee's case-insensitive operators to LIKE.
+    context_class = DamengContext
     operations = {"ILIKE": "LIKE"}
+    # DM LIMIT requires a count even when Peewee is given only an offset.
+    limit_max = 9223372036854775807
 
     field_types = {
         **peewee.FIELD,
@@ -70,7 +135,7 @@ class DamengDatabase(Database):
         self._dm_port = int(kwargs.pop("port", 5236))
         self._dm_user = kwargs.pop("user", "SYSDBA")
         self._dm_password = kwargs.pop("password", "")
-        self._dm_schema = kwargs.pop("schema", "SYSDBA")
+        self._dm_schema = kwargs.pop("schema", self._dm_user)
 
         kwargs.pop("max_allowed_packet", None)
         kwargs.pop("max_connections", None)
@@ -87,11 +152,12 @@ class DamengDatabase(Database):
                 password=self._dm_password,
                 server=self._dm_host,
                 port=self._dm_port,
+                autoCommit=True,
             )
             if self._dm_schema:
                 try:
                     cursor = conn.cursor()
-                    cursor.execute(f"SET SCHEMA {_quote_identifier(self._dm_schema)}")
+                    cursor.execute(f"SET SCHEMA {quote_identifier(self._owner())}")
                     cursor.close()
                 except Exception as exc:
                     conn.close()
@@ -99,6 +165,10 @@ class DamengDatabase(Database):
             return conn
         except Exception as exc:
             raise OperationalError(f"DaMeng connect failed: {exc}") from exc
+
+    def _connect_lock(self):
+        # Never take the schema lock on the application/transaction connection.
+        return DamengDatabase._connect(self)
 
     def _close(self, conn):
         try:
@@ -108,9 +178,13 @@ class DamengDatabase(Database):
 
     def _is_closed(self, conn):
         try:
+            if getattr(conn, "connection_dead", False):
+                return True
             cursor = conn.cursor()
-            cursor.execute("SELECT 1 FROM DUAL")
-            cursor.close()
+            try:
+                cursor.execute("SELECT 1 FROM DUAL")
+            finally:
+                cursor.close()
             return False
         except Exception:
             return True
@@ -142,10 +216,19 @@ class DamengDatabase(Database):
             "SELECT TABLE_NAME FROM ALL_TABLES WHERE OWNER = ? ORDER BY TABLE_NAME",
             (self._owner(schema),),
         )
-        return [row[0].lower() for row in cursor.fetchall()]
+        return [row[0] for row in cursor.fetchall()]
+
+    def get_schema_columns(self, table, schema=None):
+        cursor = self.execute_sql(
+            "SELECT COLUMN_NAME, DATA_TYPE, NULLABLE, DATA_LENGTH "
+            "FROM ALL_TAB_COLUMNS WHERE OWNER = ? AND TABLE_NAME = ? ORDER BY COLUMN_ID",
+            (self._owner(schema), table),
+        )
+        return [DamengColumn(name, data_type, nullable == "Y", length)
+                for name, data_type, nullable, length in cursor.fetchall()]
 
     def get_columns(self, table, schema=None):
-        table_names = self._table_candidates(table)
+        table_names = [table]
         cursor = self.execute_sql(
             "SELECT COLUMN_NAME, DATA_TYPE, NULLABLE, DATA_DEFAULT "
             "FROM ALL_TAB_COLUMNS "
@@ -167,7 +250,7 @@ class DamengDatabase(Database):
         ]
 
     def get_indexes(self, table, schema=None):
-        table_names = self._table_candidates(table)
+        table_names = [table]
         cursor = self.execute_sql(
             "SELECT I.INDEX_NAME, I.UNIQUENESS, C.COLUMN_NAME "
             "FROM ALL_INDEXES I "
@@ -182,8 +265,8 @@ class DamengDatabase(Database):
         indexes = {}
         unique = {}
         for index_name, uniqueness, column_name in cursor.fetchall():
-            name = index_name.lower()
-            indexes.setdefault(name, []).append(column_name.lower())
+            name = index_name
+            indexes.setdefault(name, []).append(column_name)
             unique[name] = uniqueness == "UNIQUE"
         return [
             IndexMetadata(name, None, columns, unique[name], table)
@@ -203,7 +286,7 @@ class DamengDatabase(Database):
         return cursor.fetchone()[0] > 0
 
     def get_primary_keys(self, table, schema=None):
-        table_names = self._table_candidates(table)
+        table_names = [table]
         cursor = self.execute_sql(
             "SELECT COLS.COLUMN_NAME "
             "FROM ALL_CONSTRAINTS CONS, ALL_CONS_COLUMNS COLS "
@@ -211,15 +294,13 @@ class DamengDatabase(Database):
             "  AND CONS.CONSTRAINT_NAME = COLS.CONSTRAINT_NAME "
             "  AND CONS.OWNER = COLS.OWNER "
             "  AND CONS.OWNER = ? "
-            "  AND COLS.TABLE_NAME IN ({})".format(", ".join(["?"] * len(table_names))),
+            "  AND COLS.TABLE_NAME IN ({}) ORDER BY COLS.POSITION".format(", ".join(["?"] * len(table_names))),
             (self._owner(schema), *table_names),
         )
-        return [row[0].lower() for row in cursor.fetchall()]
+        return [row[0] for row in cursor.fetchall()]
 
     def conflict_statement(self, on_conflict, query):
-        action = on_conflict._action.lower() if on_conflict._action else ""
-        if action in {"", "update", "ignore", "nothing"}:
-            return None
+        # Never silently execute a plain insert when conflict handling was requested.
         raise ValueError("DaMeng only supports explicit duplicate handling in application code.")
 
     def conflict_update(self, oc, query):
@@ -258,18 +339,39 @@ class DamengDatabase(Database):
         return bytes
 
     def extract_date(self, date_part, date_field):
-        return fn.EXTRACT(SQL(f"{date_part.upper()} FROM"), date_field)
+        part = date_part.upper()
+        if part not in {"YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"}:
+            raise ValueError(f"Unsupported date part: {date_part}")
+        return fn.EXTRACT(NodeList((SQL(part + " FROM"), date_field)))
 
     def truncate_date(self, date_part, date_field):
         # TRUNC(date, 'DAY') truncates to the start of the week on DaMeng;
         # 'DD' is the start of the day.
-        part = "DD" if date_part.lower() == "day" else date_part.upper()
+        parts = {"year": "YYYY", "month": "MONTH", "day": "DD", "hour": "HH", "minute": "MI", "week": "IW"}
+        part = parts.get(date_part.lower())
+        if part is None:
+            raise ValueError(f"Unsupported date part: {date_part}")
         return fn.TRUNC(date_field, SQL("'%s'" % part))
 
 
 class PooledDamengDatabase(PooledDatabase, DamengDatabase):
     def _is_closed(self, conn):
-        return DamengDatabase._is_closed(self, conn)
+        closed = DamengDatabase._is_closed(self, conn)
+        if closed:
+            DamengDatabase._close(self, conn)
+        return closed
+
+    def _can_reuse(self, conn):
+        try:
+            if not conn.autoCommit:
+                conn.rollback()
+                conn.autoCommit = True
+            if self._is_closed(conn):
+                return False
+            return True
+        except Exception:
+            DamengDatabase._close(self, conn)
+            return False
 
 
 @contextmanager
@@ -277,5 +379,5 @@ def account_transaction(db):
     if not isinstance(db, DamengDatabase):
         yield
         return
-    with db.connection_context(), db.transaction():
+    with db.connection_context(), db.atomic():
         yield

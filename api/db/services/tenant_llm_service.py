@@ -20,6 +20,7 @@ from peewee import IntegrityError
 from langfuse import Langfuse
 from common import settings
 from common.constants import MINERU_DEFAULT_CONFIG, MINERU_ENV_KEYS, PADDLEOCR_DEFAULT_CONFIG, PADDLEOCR_ENV_KEYS, LLMType
+from api.db.dameng_database import DamengDatabase
 from api.db.db_models import DB, LLMFactories, TenantLLM
 from api.db.services.common_service import CommonService
 from api.db.services.langfuse_service import TenantLangfuseService
@@ -37,6 +38,8 @@ class TenantLLMService(CommonService):
     @classmethod
     @DB.connection_context()
     def get_api_key(cls, tenant_id, model_name):
+        if isinstance(DB, DamengDatabase) and not model_name:
+            return None
         mdlnm, fid = TenantLLMService.split_model_name_and_factory(model_name)
         if not fid:
             objs = cls.query(tenant_id=tenant_id, llm_name=mdlnm)
@@ -112,6 +115,8 @@ class TenantLLMService(CommonService):
         else:
             assert False, "LLM type error"
 
+        if isinstance(DB, DamengDatabase) and not mdlnm:
+            raise LookupError(f"No model configured for {llm_type}")
         model_config = cls.get_api_key(tenant_id, mdlnm)
         mdlnm, fid = TenantLLMService.split_model_name_and_factory(mdlnm)
         if not model_config:  # for some cases seems fid mismatch
@@ -200,8 +205,8 @@ class TenantLLMService(CommonService):
         }
 
         mdlnm = llm_map.get(llm_type)
-        if mdlnm is None:
-            logging.error(f"LLM type error: {llm_type}")
+        if mdlnm is None or (isinstance(DB, DamengDatabase) and not mdlnm):
+            logging.error(f"LLM type error or unconfigured model: {llm_type}")
             return 0
 
         llm_name, llm_factory = TenantLLMService.split_model_name_and_factory(mdlnm)
