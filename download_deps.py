@@ -11,7 +11,10 @@
 
 import argparse
 import os
+import tarfile
+import time
 import urllib.request
+import zipfile
 from typing import Union
 
 import nltk
@@ -54,7 +57,84 @@ repos = [
 def download_model(repository_id):
     local_directory = os.path.abspath(os.path.join("huggingface.co", repository_id))
     os.makedirs(local_directory, exist_ok=True)
-    snapshot_download(repo_id=repository_id, local_dir=local_directory)
+    last_error = None
+    for attempt in range(1, 4):
+        try:
+            snapshot_download(repo_id=repository_id, local_dir=local_directory)
+            return
+        except Exception as exc:
+            last_error = exc
+            print(f"Model download failed for {repository_id} (attempt {attempt}/3): {exc}")
+            if attempt < 3:
+                time.sleep(10 * attempt)
+    raise RuntimeError(f"Failed to download model {repository_id}: {last_error}")
+
+
+def _download_once(url, filename):
+    temp_name = filename + ".part"
+    try:
+        urllib.request.urlretrieve(url, temp_name)
+        if not os.path.exists(temp_name) or os.path.getsize(temp_name) == 0:
+            raise RuntimeError(f"Downloaded file is empty: {filename}")
+        os.replace(temp_name, filename)
+    finally:
+        if os.path.exists(temp_name):
+            os.remove(temp_name)
+
+
+def download_file(url, filename, retries=3):
+    if os.path.exists(filename) and os.path.getsize(filename) > 0:
+        print(f"Using existing {filename} ({os.path.getsize(filename)} bytes)")
+        return
+    last_error = None
+    for attempt in range(1, retries + 1):
+        print(f"Downloading {filename} from {url} (attempt {attempt}/{retries})...")
+        try:
+            _download_once(url, filename)
+            print(f"Downloaded {filename} ({os.path.getsize(filename)} bytes)")
+            return
+        except Exception as exc:
+            last_error = exc
+            print(f"Download failed for {filename}: {exc}")
+            if attempt < retries:
+                time.sleep(5 * attempt)
+    raise RuntimeError(f"Failed to download {filename} from {url}: {last_error}")
+
+
+def verify_file(filename):
+    if not os.path.exists(filename) or os.path.getsize(filename) == 0:
+        raise RuntimeError(f"Missing or empty dependency: {filename}")
+    if zipfile.is_zipfile(filename):
+        with zipfile.ZipFile(filename) as archive:
+            bad = archive.testzip()
+            if bad is not None:
+                raise RuntimeError(f"Corrupted zip archive {filename}: {bad}")
+    elif filename.endswith((".tar.gz", ".tgz")):
+        with tarfile.open(filename, "r:gz") as archive:
+            if not archive.getmembers():
+                raise RuntimeError(f"Empty archive: {filename}")
+    print(f"Verified {filename} ({os.path.getsize(filename)} bytes)")
+
+
+def verify_models():
+    for repo_id in repos:
+        local_directory = os.path.abspath(os.path.join("huggingface.co", repo_id))
+        has_file = os.path.isdir(local_directory) and any(
+            files for _, _, files in os.walk(local_directory)
+        )
+        if not has_file:
+            raise RuntimeError(f"Missing or empty model directory: {local_directory}")
+        print(f"Verified model directory {local_directory}")
+
+    nltk_root = os.path.abspath("nltk_data")
+    for data in ["wordnet", "punkt", "punkt_tab"]:
+        found = any(
+            os.path.basename(root) == data and files
+            for root, _, files in os.walk(nltk_root)
+        )
+        if not found:
+            raise RuntimeError(f"Missing nltk data: {data}")
+        print(f"Verified nltk data {data}")
 
 
 if __name__ == "__main__":
@@ -64,18 +144,24 @@ if __name__ == "__main__":
 
     urls = get_urls(args.china_mirrors)
 
+    filenames = []
     for url in urls:
         download_url = url[0] if isinstance(url, list) else url
         filename = url[1] if isinstance(url, list) else url.split("/")[-1]
-        print(f"Downloading {filename} from {download_url}...")
-        if not os.path.exists(filename):
-            urllib.request.urlretrieve(download_url, filename)
+        download_file(download_url, filename)
+        filenames.append(filename)
 
     local_dir = os.path.abspath("nltk_data")
     for data in ["wordnet", "punkt", "punkt_tab"]:
         print(f"Downloading nltk {data}...")
-        nltk.download(data, download_dir=local_dir)
+        if not nltk.download(data, download_dir=local_dir):
+            raise RuntimeError(f"Failed to download nltk data: {data}")
 
     for repo_id in repos:
         print(f"Downloading huggingface repo {repo_id}...")
         download_model(repo_id)
+
+    for filename in filenames:
+        verify_file(filename)
+    verify_models()
+    print("All dependencies downloaded and verified.")
