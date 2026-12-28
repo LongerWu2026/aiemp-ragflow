@@ -4,6 +4,11 @@ on:
   push:
     branches:
       - aiepm-ragflow
+    paths-ignore:
+      - Dockerfile.deps
+      - download_deps.py
+      - .github/workflows/build-ragflow-deps.yml
+      - .github/workflows/docker-build.yml
   workflow_dispatch:
 
 jobs:
@@ -41,6 +46,7 @@ jobs:
           push: true
           build-args: |
             NEED_MIRROR=0
+            DEPS_IMAGE=${{ secrets.ACR_REGISTRY }}/longlong_wu/aiemp-ragflow-deps:v0.24.0-1
           tags: |
             ${{ secrets.ACR_REGISTRY }}/longlong_wu/aiemp-ragflow:aiepm-ragflow
           cache-from: type=gha

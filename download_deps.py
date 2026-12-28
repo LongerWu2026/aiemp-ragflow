@@ -128,10 +128,24 @@ def verify_models():
 
     nltk_root = os.path.abspath("nltk_data")
     for data in ["wordnet", "punkt", "punkt_tab"]:
-        found = any(
-            os.path.basename(root) == data and files
-            for root, _, files in os.walk(nltk_root)
-        )
+        found = False
+        for root, _, files in os.walk(nltk_root):
+            directory = os.path.join(root, data)
+            if os.path.isdir(directory) and any(
+                nested_files for _, _, nested_files in os.walk(directory)
+            ):
+                found = True
+                break
+
+            archive_path = directory + ".zip"
+            if os.path.isfile(archive_path) and os.path.getsize(archive_path) > 0:
+                try:
+                    with zipfile.ZipFile(archive_path) as archive:
+                        found = bool(archive.namelist()) and archive.testzip() is None
+                except zipfile.BadZipFile:
+                    found = False
+                if found:
+                    break
         if not found:
             raise RuntimeError(f"Missing nltk data: {data}")
         print(f"Verified nltk data {data}")
