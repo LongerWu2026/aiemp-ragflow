@@ -78,7 +78,8 @@ class DialogService(CommonService):
                              Each dictionary must include an 'id' field.
         """
         with DB.atomic():
-            for data in data_list:
+            for original in data_list:
+                data = original.copy()
                 data["update_time"] = current_timestamp()
                 data["update_date"] = datetime_format(datetime.now())
                 cls.model.update(data).where(cls.model.id == data["id"]).execute()
@@ -93,9 +94,9 @@ class DialogService(CommonService):
             chats = chats.where(cls.model.name == name)
         chats = chats.where((cls.model.tenant_id == tenant_id) & (cls.model.status == StatusEnum.VALID.value))
         if desc:
-            chats = chats.order_by(cls.model.getter_by(orderby).desc())
+            chats = chats.order_by(cls.get_sort_field(orderby).desc())
         else:
-            chats = chats.order_by(cls.model.getter_by(orderby).asc())
+            chats = chats.order_by(cls.get_sort_field(orderby).asc())
 
         chats = chats.paginate(page_number, items_per_page)
 
@@ -150,9 +151,9 @@ class DialogService(CommonService):
         if parser_id:
             dialogs = dialogs.where(cls.model.parser_id == parser_id)
         if desc:
-            dialogs = dialogs.order_by(cls.model.getter_by(orderby).desc())
+            dialogs = dialogs.order_by(cls.get_sort_field(orderby).desc())
         else:
-            dialogs = dialogs.order_by(cls.model.getter_by(orderby).asc())
+            dialogs = dialogs.order_by(cls.get_sort_field(orderby).asc())
 
         count = dialogs.count()
 

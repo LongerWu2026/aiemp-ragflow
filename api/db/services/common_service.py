@@ -21,6 +21,7 @@ from peewee import InterfaceError, OperationalError
 
 from api.db.db_models import DB
 from api.db.dameng_database import DamengDatabase
+from api.db.query_compat import resolve_sort_field
 from common.misc_utils import get_uuid
 from common.time_utils import current_timestamp, datetime_format
 
@@ -36,11 +37,11 @@ def retry_db_operation(func):
         return func(*args, **kwargs)
 
     @wraps(func)
-    def without_ambiguous_dameng_write_retries(*args, **kwargs):
-        if isinstance(DB, DamengDatabase):
+    def without_ambiguous_write_retries(*args, **kwargs):
+        if isinstance(DB, DamengDatabase) or DB.in_transaction():
             return func(*args, **kwargs)
         return wrapper(*args, **kwargs)
-    return without_ambiguous_dameng_write_retries
+    return without_ambiguous_write_retries
 
 class CommonService:
     """Base service class that provides common database operations.
@@ -55,6 +56,10 @@ class CommonService:
     """
 
     model = None
+
+    @classmethod
+    def get_sort_field(cls, field):
+        return resolve_sort_field(cls.model, field)
 
     @classmethod
     @DB.connection_context()
@@ -98,12 +103,11 @@ class CommonService:
         else:
             query_records = cls.model.select()
         if reverse is not None:
-            if not order_by or not hasattr(cls.model, order_by):
-                order_by = "create_time"
+            sort_field = cls.get_sort_field(order_by or "create_time")
             if reverse is True:
-                query_records = query_records.order_by(cls.model.getter_by(order_by).desc())
+                query_records = query_records.order_by(sort_field.desc())
             elif reverse is False:
-                query_records = query_records.order_by(cls.model.getter_by(order_by).asc())
+                query_records = query_records.order_by(sort_field.asc())
         return query_records
 
     @classmethod
@@ -200,6 +204,7 @@ class CommonService:
         """
         current_ts = current_timestamp()
         current_datetime = datetime_format(datetime.now())
+        data_list = [data.copy() for data in data_list]
         with DB.atomic():
             for d in data_list:
                 d["create_time"] = current_ts
@@ -225,6 +230,7 @@ class CommonService:
 
         timestamp = current_timestamp()
         cur_datetime = datetime_format(datetime.now())
+        data_list = [data.copy() for data in data_list]
         for data in data_list:
             data["update_time"] = timestamp
             data["update_date"] = cur_datetime
@@ -242,6 +248,7 @@ class CommonService:
         #     data: Updated field values
         # Returns:
         #     Number of records updated
+        data = data.copy()
         data["update_time"] = current_timestamp()
         data["update_date"] = datetime_format(datetime.now())
         num = cls.model.update(data).where(cls.model.id == pid).execute()
@@ -255,13 +262,9 @@ class CommonService:
         #     pid: Record ID
         # Returns:
         #     Tuple of (success, record)
-        try:
-            obj = cls.model.get_or_none(cls.model.id == pid)
-            if obj:
-                return True, obj
-        except Exception:
-            pass
-        return False, None
+        # get_or_none handles DoesNotExist, but database failures must propagate.
+        obj = cls.model.get_or_none(cls.model.id == pid)
+        return (True, obj) if obj is not None else (False, None)
 
     @classmethod
     @DB.connection_context()

@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import re
 from unittest.mock import Mock
@@ -88,6 +89,16 @@ def local_db(monkeypatch, tmp_path):
     yield db
     if not db.is_closed():
         db.close()
+
+
+def test_task_upsert_preserves_json_queue_payload(local_db):
+    from api.db.db_utils import bulk_insert_into_db
+
+    for priority in (0, 1):
+        task = {"id": "task", "doc_id": "doc", "priority": priority}
+        bulk_insert_into_db(models.Task, [task], replace_on_conflict=True)
+        assert json.loads(json.dumps(task))["priority"] == priority
+        assert models.Task.get_by_id("task").priority == priority
 
 
 def test_settings_and_sync_defaults(local_db):

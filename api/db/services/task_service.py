@@ -18,11 +18,13 @@ import os
 import random
 import xxhash
 from datetime import datetime
+from contextlib import nullcontext
 
 from api.db.db_utils import bulk_insert_into_db
 from deepdoc.parser import PdfParser
-from peewee import JOIN
+from peewee import JOIN, MySQLDatabase, fn
 from api.db.db_models import DB, File2Document, File
+from api.db.dameng_database import DamengDatabase
 from api.db import FileType
 from api.db.db_models import Task, Document, Knowledgebase, Tenant
 from api.db.services.common_service import CommonService
@@ -130,8 +132,16 @@ class TaskService(CommonService):
             msg = "\nERROR: Task is abandoned after 3 times attempts."
             prog = -1
 
+        # Oracle-mode DM treats NULL as the empty operand of ||. MySQL
+        # uses logical OR for || unless PIPES_AS_CONCAT is enabled.
+        if isinstance(DB, DamengDatabase):
+            combined_msg = cls.model.progress_msg.concat(msg)
+        else:
+            previous_msg = fn.COALESCE(cls.model.progress_msg, "")
+            combined_msg = (fn.CONCAT(previous_msg, msg) if isinstance(DB, MySQLDatabase)
+                            else previous_msg.concat(msg))
         cls.model.update(
-            progress_msg=cls.model.progress_msg + msg,
+            progress_msg=combined_msg,
             progress=prog,
             retry_count=docs[0]["retry_count"] + 1,
         ).where(cls.model.id == docs[0]["id"]).execute()
@@ -314,35 +324,28 @@ class TaskService(CommonService):
                         - progress_msg (str, optional): Progress message to append
                         - progress (float, optional): Progress percentage (0.0 to 1.0)
         """
-        task = cls.model.get_by_id(id)
-        if not task:
-            logging.warning("Update_progress error: task not found")
-            return
-
-        if os.environ.get("MACOS"):
-            if info["progress_msg"]:
-                progress_msg = trim_header_by_lines(task.progress_msg + "\n" + info["progress_msg"], 3000)
+        lock = nullcontext() if os.environ.get("MACOS") else DB.lock("update_progress", -1)
+        with lock:
+            # Read the latest log while holding the lock so concurrent callbacks
+            # do not append to the same stale value and lose messages.
+            task = cls.model.get_by_id(id)
+            if not task:
+                logging.warning("Update_progress error: task not found")
+                return
+            message = info.get("progress_msg")
+            if message:
+                progress_msg = trim_header_by_lines((task.progress_msg or "") + "\n" + message, 3000)
                 cls.model.update(progress_msg=progress_msg).where(cls.model.id == id).execute()
-            if "progress" in info:
-                prog = info["progress"]
+            prog = info.get("progress")
+            if prog is not None:
                 condition = (cls.model.id == id) & (cls.model.progress != -1)
                 if prog != -1:
                     condition = condition & (cls.model.progress < prog)
                 cls.model.update(progress=prog).where(condition).execute()
-        else:
-            with DB.lock("update_progress", -1):
-                if info["progress_msg"]:
-                    progress_msg = trim_header_by_lines(task.progress_msg + "\n" + info["progress_msg"], 3000)
-                    cls.model.update(progress_msg=progress_msg).where(cls.model.id == id).execute()
-                if "progress" in info:
-                    prog = info["progress"]
-                    condition = (cls.model.id == id) & (cls.model.progress != -1)
-                    if prog != -1:
-                        condition = condition & (cls.model.progress < prog)
-                    cls.model.update(progress=prog).where(condition).execute()
 
-        process_duration = (datetime.now() - task.begin_at).total_seconds()
-        cls.model.update(process_duration=process_duration).where(cls.model.id == id).execute()
+            if task.begin_at is not None:
+                process_duration = (datetime.now() - task.begin_at).total_seconds()
+                cls.model.update(process_duration=process_duration).where(cls.model.id == id).execute()
 
     @classmethod
     @DB.connection_context()
@@ -479,6 +482,8 @@ def reuse_prev_task_chunks(task: dict, prev_tasks: list[dict], chunking_config: 
         - The previous task was completed successfully (progress = 1.0)
         - The previous task has valid chunk IDs
     """
+    if not task.get("digest"):
+        return 0  # No verified configuration digest; never reuse unidentified chunks.
     idx = 0
     while idx < len(prev_tasks):
         prev_task = prev_tasks[idx]

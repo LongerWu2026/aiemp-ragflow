@@ -53,9 +53,9 @@ class UserCanvasService(CommonService):
         agents = agents.where(cls.model.user_id == tenant_id)
         agents = agents.where(cls.model.canvas_category == canvas_category)
         if desc:
-            agents = agents.order_by(cls.model.getter_by(orderby).desc())
+            agents = agents.order_by(cls.get_sort_field(orderby).desc())
         else:
-            agents = agents.order_by(cls.model.getter_by(orderby).asc())
+            agents = agents.order_by(cls.get_sort_field(orderby).asc())
 
         agents = agents.paginate(page_number, items_per_page)
 
@@ -166,9 +166,9 @@ class UserCanvasService(CommonService):
         if canvas_category:
             agents = agents.where(cls.model.canvas_category == canvas_category)
         if desc:
-            agents = agents.order_by(cls.model.getter_by(orderby).desc())
+            agents = agents.order_by(cls.get_sort_field(orderby).desc())
         else:
-            agents = agents.order_by(cls.model.getter_by(orderby).asc())
+            agents = agents.order_by(cls.get_sort_field(orderby).asc())
 
         count = agents.count()
         if page_number and items_per_page:
@@ -194,6 +194,8 @@ async def completion(tenant_id, agent_id, session_id=None, **kwargs):
     files = kwargs.get("files", [])
     inputs = kwargs.get("inputs", {})
     user_id = kwargs.get("user_id", "")
+    if user_id is None:
+        user_id = ""
     custom_header = kwargs.get("custom_header", "")
 
     if session_id:
@@ -254,7 +256,9 @@ async def completion(tenant_id, agent_id, session_id=None, **kwargs):
 async def completion_openai(tenant_id, agent_id, question, session_id=None, stream=True, **kwargs):
     tiktoken_encoder = tiktoken.get_encoding("cl100k_base")
     prompt_tokens = len(tiktoken_encoder.encode(str(question)))
-    user_id = kwargs.get("user_id", "")
+    user_id = kwargs.pop("user_id", "")
+    if user_id is None:
+        user_id = ""
 
     if stream:
         completion_tokens = 0

@@ -42,6 +42,7 @@ from memory.services.messages import MessageService
 from rag.nlp import search
 from common.constants import ActiveEnum
 from common import settings
+from common.account_validation import account_nickname, tenant_name
 
 def create_new_user(user_info: dict) -> dict:
     """
@@ -58,6 +59,7 @@ def create_new_user(user_info: dict) -> dict:
         "user_info": <dict>, # if true, return user_info
     }
     """
+    user_info["nickname"] = account_nickname(user_info.get("nickname"), user_info.get("email"))
     # generate user_id and access_token for user
     user_id = uuid.uuid1().hex
     user_info['id'] = user_id
@@ -65,7 +67,7 @@ def create_new_user(user_info: dict) -> dict:
     # construct tenant info
     tenant = {
         "id": user_id,
-        "name": user_info["nickname"] + "‘s Kingdom",
+        "name": tenant_name(user_info["nickname"]),
         "llm_id": settings.CHAT_MDL,
         "embd_id": settings.EMBEDDING_MDL,
         "asr_id": settings.ASR_MDL,

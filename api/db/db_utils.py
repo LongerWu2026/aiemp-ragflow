@@ -41,7 +41,7 @@ def _primary_key_filter(model, row):
 def _dameng_insert_or_update(model, rows, preserve):
     for row in rows:
         try:
-            model.insert(row).execute()
+            model.insert(row.copy()).execute()
         except Exception as exc:
             if not _is_duplicate_key_error(exc):
                 raise
@@ -66,6 +66,10 @@ def _dameng_insert_or_update(model, rows, preserve):
 def bulk_insert_into_db(model, data_source, replace_on_conflict=False):
     if not data_source:
         return
+
+    # DB-only timestamps and ORM normalization must not alter the caller's
+    # task/event dictionaries. Every upsert batch owns its own row mappings.
+    data_source = [row.copy() for row in data_source]
 
     # DM DDL commits a transaction even when the table already exists.
     if not isinstance(DB, PooledDamengDatabase) or not model.table_exists():

@@ -18,6 +18,7 @@ from datetime import datetime
 import peewee
 
 from api.db.db_models import DB, API4Conversation, APIToken, Dialog
+from api.db.dameng_database import DamengDatabase
 from api.db.services.common_service import CommonService
 from common.time_utils import current_timestamp, datetime_format
 
@@ -69,9 +70,9 @@ class API4ConversationService(CommonService):
         if exp_user_id:
             sessions = sessions.where(cls.model.exp_user_id == exp_user_id)
         if desc:
-            sessions = sessions.order_by(cls.model.getter_by(orderby).desc())
+            sessions = sessions.order_by(cls.get_sort_field(orderby).desc())
         else:
-            sessions = sessions.order_by(cls.model.getter_by(orderby).asc())
+            sessions = sessions.order_by(cls.get_sort_field(orderby).asc())
         count = sessions.count()
         sessions = sessions.paginate(page_number, items_per_page)
 
@@ -99,12 +100,16 @@ class API4ConversationService(CommonService):
     def stats(cls, tenant_id, from_date, to_date, source=None):
         if len(to_date) == 10:
             to_date += " 23:59:59"
+        unique_users = peewee.fn.COUNT(cls.model.user_id.distinct())
+        if isinstance(DB, DamengDatabase):
+            # MySQL counted the empty anonymous ID as one distinct user. DM
+            # stores it as NULL, which COUNT(DISTINCT ...) otherwise excludes.
+            unique_users += peewee.fn.MAX(peewee.Case(None, [(cls.model.user_id.is_null(), 1)], 0))
         return cls.model.select(
             cls.model.create_date.truncate("day").alias("dt"),
             peewee.fn.COUNT(
                 cls.model.id).alias("pv"),
-            peewee.fn.COUNT(
-                cls.model.user_id.distinct()).alias("uv"),
+            unique_users.alias("uv"),
             peewee.fn.SUM(
                 cls.model.tokens).alias("tokens"),
             peewee.fn.SUM(

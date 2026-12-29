@@ -38,14 +38,17 @@ async def create():
         return get_data_error_result(message="Search name must be string.")
     if search_name.strip() == "":
         return get_data_error_result(message="Search name can't be empty.")
-    if len(search_name.encode("utf-8")) > 255:
-        return get_data_error_result(message=f"Search name length is {len(search_name)} which is large than 255.")
+    if len(search_name.encode("utf-8")) > DATASET_NAME_LIMIT:
+        return get_data_error_result(message=f"Search name must be at most {DATASET_NAME_LIMIT} UTF-8 bytes.")
     e, _ = TenantService.get_by_id(current_user.id)
     if not e:
         return get_data_error_result(message="Authorized identity.")
 
     search_name = search_name.strip()
     search_name = duplicate_name(SearchService.query, name=search_name, tenant_id=current_user.id, status=StatusEnum.VALID.value)
+
+    if len(search_name.encode("utf-8")) > DATASET_NAME_LIMIT:
+        return get_data_error_result(message=f"Generated search name exceeds {DATASET_NAME_LIMIT} UTF-8 bytes; choose a shorter name.")
 
     req["id"] = get_uuid()
     req["name"] = search_name
@@ -72,7 +75,7 @@ async def update():
     if req["name"].strip() == "":
         return get_data_error_result(message="Search name can't be empty.")
     if len(req["name"].encode("utf-8")) > DATASET_NAME_LIMIT:
-        return get_data_error_result(message=f"Search name length is {len(req['name'])} which is large than {DATASET_NAME_LIMIT}")
+        return get_data_error_result(message=f"Search name must be at most {DATASET_NAME_LIMIT} UTF-8 bytes.")
     req["name"] = req["name"].strip()
     tenant_id = req["tenant_id"]
     e, _ = TenantService.get_by_id(tenant_id)

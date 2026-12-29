@@ -38,6 +38,7 @@ from api.db.joint_services.memory_message_service import init_message_id_sequenc
 from common.constants import LLMType
 from common.file_utils import get_project_base_directory
 from common import settings
+from common.account_validation import account_nickname, tenant_name
 from api.common.base64 import encode_to_base64
 
 DEFAULT_SUPERUSER_NICKNAME = os.getenv("DEFAULT_SUPERUSER_NICKNAME", "admin")
@@ -51,7 +52,7 @@ def init_superuser(nickname=DEFAULT_SUPERUSER_NICKNAME, email=DEFAULT_SUPERUSER_
     user_info = {
         "id": uuid.uuid1().hex,
         "password": encode_to_base64(password),
-        "nickname": nickname,
+        "nickname": account_nickname(nickname, email),
         "is_superuser": True,
         "email": email,
         "creator": "system",
@@ -59,7 +60,7 @@ def init_superuser(nickname=DEFAULT_SUPERUSER_NICKNAME, email=DEFAULT_SUPERUSER_
     }
     tenant = {
         "id": user_info["id"],
-        "name": user_info["nickname"] + "‘s Kingdom",
+        "name": tenant_name(user_info["nickname"]),
         "llm_id": settings.CHAT_MDL,
         "embd_id": settings.EMBEDDING_MDL,
         "asr_id": settings.ASR_MDL,

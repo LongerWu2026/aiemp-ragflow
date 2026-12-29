@@ -31,6 +31,7 @@ from api.constants import MEMORY_NAME_LIMIT, MEMORY_SIZE_LIMIT
 from memory.services.messages import MessageService
 from memory.utils.prompt_util import PromptAssembler
 from common.constants import MemoryType, RetCode, ForgettingPolicy
+from common.account_validation import text_length
 
 
 @manager.route("/memories", methods=["POST"])  # noqa: F821
@@ -43,7 +44,7 @@ async def create_memory():
     t_parsed = time.perf_counter() if timing_enabled else None
     # check name length
     name = req["name"]
-    memory_name = name.strip()
+    memory_name = name.strip() if isinstance(name, str) else ""
     if len(memory_name) == 0:
         if timing_enabled:
             logging.info(
@@ -53,7 +54,7 @@ async def create_memory():
                 request.path,
             )
         return get_error_argument_result("Memory name cannot be empty or whitespace.")
-    if len(memory_name) > MEMORY_NAME_LIMIT:
+    if text_length(memory_name) > MEMORY_NAME_LIMIT:
         if timing_enabled:
             logging.info(
                 "api_timing create_memory invalid_name parse_ms=%.2f total_ms=%.2f path=%s",
@@ -61,7 +62,7 @@ async def create_memory():
                 (time.perf_counter() - t_start) * 1000,
                 request.path,
             )
-        return get_error_argument_result(f"Memory name '{memory_name}' exceeds limit of {MEMORY_NAME_LIMIT}.")
+        return get_error_argument_result(f"Memory name '{memory_name}' exceeds database column limit of {MEMORY_NAME_LIMIT}.")
     # check memory_type valid
     if not isinstance(req["memory_type"], list):
         if timing_enabled:
@@ -121,11 +122,11 @@ async def update_memory(memory_id):
     # check name length
     if "name" in req:
         name = req["name"]
-        memory_name = name.strip()
+        memory_name = name.strip() if isinstance(name, str) else ""
         if len(memory_name) == 0:
             return get_error_argument_result("Memory name cannot be empty or whitespace.")
-        if len(memory_name) > MEMORY_NAME_LIMIT:
-            return get_error_argument_result(f"Memory name '{memory_name}' exceeds limit of {MEMORY_NAME_LIMIT}.")
+        if text_length(memory_name) > MEMORY_NAME_LIMIT:
+            return get_error_argument_result(f"Memory name '{memory_name}' exceeds database column limit of {MEMORY_NAME_LIMIT}.")
         update_dict["name"] = memory_name
     # check permissions valid
     if req.get("permissions"):
@@ -192,6 +193,8 @@ async def update_memory(memory_id):
         updated_memory = MemoryService.get_by_memory_id(memory_id)
         return get_json_result(message=True, data=format_ret_data_from_memory(updated_memory))
 
+    except ValueError as e:
+        return get_error_argument_result(str(e))
     except Exception as e:
         logging.error(e)
         return get_json_result(message=str(e), code=RetCode.SERVER_ERROR)
@@ -282,7 +285,12 @@ async def get_memory_detail(memory_id):
             task_list.sort(key=lambda t: t["create_time"]) # asc, use newer when exist more than one task
             for task in task_list:
                 # the 'digest' field carries the source_id when a task is created, so use 'digest' as key
-                extract_task_mapping.update({int(task["digest"]): task})
+                try:
+                    source_id = int(task.get("digest") or "")
+                except (TypeError, ValueError):
+                    logging.warning("Skipping memory task %s without a valid source ID", task.get("id"))
+                    continue
+                extract_task_mapping[source_id] = task
     for message in messages["message_list"]:
         message["agent_name"] = agent_name_mapping.get(message["agent_id"], "Unknown")
         message["task"] = extract_task_mapping.get(message["message_id"], {})

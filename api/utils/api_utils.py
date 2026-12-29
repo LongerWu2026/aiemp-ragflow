@@ -43,6 +43,7 @@ from peewee import OperationalError
 
 from common.constants import ActiveEnum
 from api.db.db_models import APIToken
+from api.db.query_compat import InvalidSortField
 from api.utils.json_encode import CustomJSONEncoder
 from common.mcp_tool_call_conn import MCPToolCallSession, close_multiple_mcp_toolcall_sessions
 from api.db.services.tenant_llm_service import LLMFactoriesService
@@ -130,6 +131,8 @@ def get_data_error_result(code=RetCode.DATA_ERROR, message="Sorry! Data missing!
 
 
 def server_error_response(e):
+    if isinstance(e, InvalidSortField):
+        return get_json_result(code=RetCode.ARGUMENT_ERROR, message=str(e))
     # Quart invokes this handler outside the original except block, so we must pass exc_info manually.
     logging.error("Unhandled exception during request", exc_info=(type(e), e, e.__traceback__))
     try:

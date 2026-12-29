@@ -36,6 +36,7 @@ from playhouse.pool import PooledMySQLDatabase, PooledPostgresqlDatabase
 from api import utils
 from api.db import SerializedType
 from api.db.dameng_database import PooledDamengDatabase, is_connection_error, is_duplicate_key_error, quote_identifier
+from api.db.query_compat import resolve_sort_field
 from api.utils.json_encode import json_dumps, json_loads
 from api.utils.configs import deserialize_b64, serialize_b64
 
@@ -204,22 +205,26 @@ class BaseModel(Model):
         if filters:
             query_records = cls.select().where(*filters)
             if reverse is not None:
-                if not order_by or not hasattr(cls, f"{order_by}"):
-                    order_by = "create_time"
+                sort_field = resolve_sort_field(cls, order_by or "create_time")
                 if reverse is True:
-                    query_records = query_records.order_by(cls.getter_by(f"{order_by}").desc())
+                    query_records = query_records.order_by(sort_field.desc())
                 elif reverse is False:
-                    query_records = query_records.order_by(cls.getter_by(f"{order_by}").asc())
+                    query_records = query_records.order_by(sort_field.asc())
             return [query_record for query_record in query_records]
         else:
             return []
 
     @classmethod
     def insert(cls, __data=None, **insert):
+        # Peewee accepts Field objects as dictionary keys, but callers may reuse
+        # their original dict as a JSON/Redis payload. Never mutate it.
         if isinstance(__data, dict) and __data:
-            __data[cls._meta.combined["create_time"]] = current_timestamp()
-        if insert:
-            insert["create_time"] = current_timestamp()
+            __data = __data.copy()
+            create_field = cls._meta.combined["create_time"]
+            if create_field not in __data and "create_time" not in __data and "create_time" not in insert:
+                __data["create_time"] = current_timestamp()
+        elif insert:
+            insert.setdefault("create_time", current_timestamp())
 
         return super().insert(__data, **insert)
 
@@ -263,7 +268,7 @@ class RetryingPooledMySQLDatabase(PooledMySQLDatabase):
                     (hasattr(e, '__class__') and e.__class__.__name__ == 'InterfaceError')
                 )
 
-                if should_retry and attempt < self.max_retries:
+                if should_retry and not self.in_transaction() and attempt < self.max_retries:
                     logging.warning(
                         f"Database connection issue (attempt {attempt+1}/{self.max_retries}): {e}"
                     )
@@ -306,7 +311,7 @@ class RetryingPooledMySQLDatabase(PooledMySQLDatabase):
                     (hasattr(e, '__class__') and e.__class__.__name__ == 'InterfaceError')
                 )
 
-                if should_retry and attempt < self.max_retries:
+                if should_retry and not self.in_transaction() and attempt < self.max_retries:
                     logging.warning(
                         f"Lost connection during transaction (attempt {attempt+1}/{self.max_retries})"
                     )
@@ -340,7 +345,7 @@ class RetryingPooledPostgresqlDatabase(PooledPostgresqlDatabase):
 
                 should_retry = any(msg in str(e).lower() for msg in error_messages)
 
-                if should_retry and attempt < self.max_retries:
+                if should_retry and not self.in_transaction() and attempt < self.max_retries:
                     logging.warning(
                         f"PostgreSQL connection issue (attempt {attempt+1}/{self.max_retries}): {e}"
                     )
@@ -377,7 +382,7 @@ class RetryingPooledPostgresqlDatabase(PooledPostgresqlDatabase):
 
                 should_retry = any(msg in str(e).lower() for msg in error_messages)
 
-                if should_retry and attempt < self.max_retries:
+                if should_retry and not self.in_transaction() and attempt < self.max_retries:
                     logging.warning(
                         f"PostgreSQL connection lost during transaction (attempt {attempt+1}/{self.max_retries})"
                     )
@@ -416,7 +421,7 @@ class RetryingPooledOceanBaseDatabase(PooledMySQLDatabase):
                     (hasattr(e, '__class__') and e.__class__.__name__ == 'InterfaceError')
                 )
 
-                if should_retry and attempt < self.max_retries:
+                if should_retry and not self.in_transaction() and attempt < self.max_retries:
                     logging.warning(
                         f"OceanBase connection issue (attempt {attempt+1}/{self.max_retries}): {e}"
                     )
@@ -457,7 +462,7 @@ class RetryingPooledOceanBaseDatabase(PooledMySQLDatabase):
                     (hasattr(e, '__class__') and e.__class__.__name__ == 'InterfaceError')
                 )
 
-                if should_retry and attempt < self.max_retries:
+                if should_retry and not self.in_transaction() and attempt < self.max_retries:
                     logging.warning(
                         f"Lost connection during transaction (attempt {attempt+1}/{self.max_retries})"
                     )
@@ -804,8 +809,12 @@ DB.lock = DatabaseLock[settings.DATABASE_TYPE.upper()].value
 
 def close_connection():
     try:
-        if DB:
-            DB.close_stale(age=30)
+        # Peewee close_stale() forcibly closes *checked-out* connections,
+        # including another worker's long-running transaction. At request/worker
+        # boundaries return only this thread's connection. The pool's own
+        # stale_timeout handles expired idle connections on checkout/checkin.
+        if DB and not DB.is_closed() and not DB.in_transaction():
+            DB.close()
     except Exception as e:
         logging.exception(e)
 
@@ -903,14 +912,18 @@ class DamengEmptyString:
 
     def __eq__(self, other):
         # A bound NULL in an equality predicate never matches a row.
-        if self.null and isinstance(other, str) and other == "":
+        if self._dm_empty and isinstance(other, str) and other == "":
             return self.is_null()
         return super().__eq__(other)
 
     def __ne__(self, other):
-        if self.null and isinstance(other, str) and other == "":
+        if self._dm_empty and isinstance(other, str) and other == "":
             return self.is_null(False)
-        return super().__ne__(other)
+        predicate = super().__ne__(other)
+        if self._dm_empty and isinstance(other, str):
+            # A logical empty string is also different from every nonempty one.
+            return self.is_null() | predicate
+        return predicate
 
     def _in_with_empty(self, values, negate):
         rest = [v for v in values if v != ""]
@@ -927,28 +940,29 @@ class DamengEmptyString:
         return Expression(self, OP.NOT_IN if negate else OP.IN, values)
 
     def in_(self, values):
-        if self.null and isinstance(values, (list, tuple, set, frozenset)):
+        if self._dm_empty and isinstance(values, (list, tuple, set, frozenset)):
             return self._in_with_empty(list(values), negate=False)
         return super().in_(values)
 
     def not_in(self, values):
-        if self.null and isinstance(values, (list, tuple, set, frozenset)):
+        if self._dm_empty and isinstance(values, (list, tuple, set, frozenset)):
             return self._in_with_empty(list(values), negate=True)
         return super().not_in(values)
 
     def __lshift__(self, values):
         return self.in_(values)
 
-    def __init__(self, **kwargs):
-        super().__init__(null=isinstance(DB, PooledDamengDatabase), **kwargs)
+    def __init__(self, *, nullable_in_other_databases=False, **kwargs):
+        self._dm_empty = isinstance(DB, PooledDamengDatabase)
+        super().__init__(null=self._dm_empty or nullable_in_other_databases, **kwargs)
 
     def db_value(self, value):
-        if self.null and value == "":
+        if self._dm_empty and value == "":
             return None
         return super().db_value(value)
 
     def python_value(self, value):
-        if self.null and value is None:
+        if self._dm_empty and value is None:
             return ""
         return super().python_value(value)
 
@@ -959,6 +973,36 @@ class EmptyCharField(DamengEmptyString, CharField):
 
 class EmptyTextField(DamengEmptyString, TextField):
     pass
+
+
+class NullableEmptyTextField(DamengEmptyString, TextField):
+    """A logically empty text stored as NULL in DM, with the existing nullable DDL.
+
+    Preserve explicit NULL reads on other databases. Consumers also tolerate
+    NULL from in-memory objects and any historically incomplete records.
+    """
+
+    def __init__(self, **kwargs):
+        super().__init__(nullable_in_other_databases=True, **kwargs)
+
+
+class NullableEmptyLongTextField(DamengEmptyString, LongTextField):
+    def __init__(self, **kwargs):
+        super().__init__(nullable_in_other_databases=True, **kwargs)
+
+
+class AnonymousUserIdField(EmptyCharField):
+    """API sessions permit anonymous users; only DM stores that value as NULL."""
+
+    def db_value(self, value):
+        return super().db_value("" if value is None else value)
+
+
+class NullableConversationUserIdField(DamengEmptyString, CharField):
+    """Regular chat already allows NULL; render anonymous IDs as empty in DM."""
+
+    def __init__(self, **kwargs):
+        super().__init__(nullable_in_other_databases=True, **kwargs)
 
 
 class TenantModelIdField(EmptyCharField):
@@ -1069,8 +1113,8 @@ class TenantLLM(DataBaseModel):
 
 class TenantLangfuse(DataBaseModel):
     tenant_id = CharField(max_length=32, null=False, primary_key=True)
-    secret_key = CharField(max_length=2048, null=False, help_text="SECRET KEY", index=True)
-    public_key = CharField(max_length=2048, null=False, help_text="PUBLIC KEY", index=True)
+    secret_key = CharField(max_length=2048, null=False, help_text="SECRET KEY", index=not isinstance(DB, PooledDamengDatabase))
+    public_key = CharField(max_length=2048, null=False, help_text="PUBLIC KEY", index=not isinstance(DB, PooledDamengDatabase))
     host = CharField(max_length=128, null=False, help_text="HOST", index=True)
 
     def __str__(self):
@@ -1133,7 +1177,7 @@ class Document(DataBaseModel):
     token_num = IntegerField(default=0, index=True)
     chunk_num = IntegerField(default=0, index=True)
     progress = FloatField(default=0, index=True)
-    progress_msg = TextField(null=True, help_text="process message", default="")
+    progress_msg = NullableEmptyTextField(help_text="process message", default="")
     process_begin_at = DateTimeField(null=True, index=True)
     process_duration = FloatField(default=0)
     suffix = EmptyCharField(max_length=32, help_text="The real file extension suffix", index=True)
@@ -1181,10 +1225,10 @@ class Task(DataBaseModel):
     process_duration = FloatField(default=0)
 
     progress = FloatField(default=0, index=True)
-    progress_msg = TextField(null=True, help_text="process message", default="")
+    progress_msg = NullableEmptyTextField(help_text="process message", default="")
     retry_count = IntegerField(default=0)
-    digest = TextField(null=True, help_text="task digest", default="")
-    chunk_ids = LongTextField(null=True, help_text="chunk ids", default="")
+    digest = NullableEmptyTextField(help_text="task digest", default="")
+    chunk_ids = NullableEmptyLongTextField(help_text="chunk ids", default="")
 
 
 class Dialog(DataBaseModel):
@@ -1228,7 +1272,7 @@ class Conversation(DataBaseModel):
     name = CharField(max_length=255, null=True, help_text="conversation name", index=True)
     message = JSONField(null=True)
     reference = JSONField(null=True, default=[])
-    user_id = CharField(max_length=255, null=True, help_text="user_id", index=True)
+    user_id = NullableConversationUserIdField(max_length=255, help_text="user_id", index=True)
 
     class Meta:
         db_table = "conversation"
@@ -1250,7 +1294,7 @@ class API4Conversation(DataBaseModel):
     id = CharField(max_length=32, primary_key=True)
     name = CharField(max_length=255, null=True, help_text="conversation name", index=False)
     dialog_id = CharField(max_length=32, null=False, index=True)
-    user_id = CharField(max_length=255, null=False, help_text="user_id", index=True)
+    user_id = AnonymousUserIdField(max_length=255, default="", help_text="user_id", index=True)
     exp_user_id = CharField(max_length=255, null=True, help_text="exp_user_id", index=True)
     message = JSONField(null=True)
     reference = JSONField(null=True, default=[])
@@ -1379,7 +1423,7 @@ class PipelineOperationLog(DataBaseModel):
     document_type = CharField(max_length=255, null=False, help_text="Document type")
     source_from = CharField(max_length=255, null=False, help_text="Source")
     progress = FloatField(default=0, index=True)
-    progress_msg = TextField(null=True, help_text="process message", default="")
+    progress_msg = NullableEmptyTextField(help_text="process message", default="")
     process_begin_at = DateTimeField(null=True, index=True)
     process_duration = FloatField(default=0)
     dsl = JSONField(null=True, default=dict)
@@ -1425,22 +1469,20 @@ class Connector2Kb(DataBaseModel):
 class DateTimeTzField(CharField):
     field_type = 'VARCHAR'
 
-    def db_value(self, value: datetime|None) -> str|None:
-        if value is not None:
-            if value.tzinfo is not None:
-                return value.isoformat()
-            else:
-                return value.replace(tzinfo=timezone.utc).isoformat()
-        return value
+    @staticmethod
+    def normalize(value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
+        if value.utcoffset() is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
 
-    def python_value(self, value: str|None) -> datetime|None:
-        if value is not None:
-            dt = datetime.fromisoformat(value)
-            if dt.tzinfo is None:
-                import pytz
-                return dt.replace(tzinfo=pytz.UTC)
-            return dt
-        return value
+    def db_value(self, value: datetime | None) -> str | None:
+        value = self.normalize(value)
+        return value.isoformat(timespec="microseconds") if value is not None else None
+
+    def python_value(self, value: str | None) -> datetime | None:
+        return self.normalize(datetime.fromisoformat(value)) if value else None
 
 
 class SyncLogs(DataBaseModel):
@@ -1453,7 +1495,7 @@ class SyncLogs(DataBaseModel):
     docs_removed_from_index = IntegerField(default=0, index=False)
     error_msg = EmptyTextField(help_text="process message", default="")
     error_count = IntegerField(default=0, index=False)
-    full_exception_trace = TextField(null=True, help_text="process message", default="")
+    full_exception_trace = NullableEmptyTextField(help_text="process message", default="")
     time_started = DateTimeField(null=True, index=True)
     poll_range_start = DateTimeTzField(max_length=255, null=True, index=True)
     poll_range_end = DateTimeTzField(max_length=255, null=True, index=True)

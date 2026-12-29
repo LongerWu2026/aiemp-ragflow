@@ -185,9 +185,9 @@ class KnowledgebaseService(CommonService):
         if parser_id:
             kbs = kbs.where(cls.model.parser_id == parser_id)
         if desc:
-            kbs = kbs.order_by(cls.model.getter_by(orderby).desc())
+            kbs = kbs.order_by(cls.get_sort_field(orderby).desc())
         else:
-            kbs = kbs.order_by(cls.model.getter_by(orderby).asc())
+            kbs = kbs.order_by(cls.get_sort_field(orderby).asc())
 
         count = kbs.count()
 
@@ -460,9 +460,9 @@ class KnowledgebaseService(CommonService):
         )
 
         if desc:
-            kbs = kbs.order_by(cls.model.getter_by(orderby).desc())
+            kbs = kbs.order_by(cls.get_sort_field(orderby).desc())
         else:
-            kbs = kbs.order_by(cls.model.getter_by(orderby).asc())
+            kbs = kbs.order_by(cls.get_sort_field(orderby).asc())
 
         total = kbs.count()
         kbs = kbs.paginate(page_number, items_per_page)

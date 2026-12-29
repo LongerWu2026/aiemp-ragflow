@@ -16,12 +16,12 @@
 import os
 import json
 import logging
-from peewee import IntegrityError
+from peewee import IntegrityError, fn
 from langfuse import Langfuse
 from common import settings
 from common.constants import MINERU_DEFAULT_CONFIG, MINERU_ENV_KEYS, PADDLEOCR_DEFAULT_CONFIG, PADDLEOCR_ENV_KEYS, LLMType
 from api.db.dameng_database import DamengDatabase
-from api.db.db_models import DB, LLMFactories, TenantLLM
+from api.db.db_models import DB, LLM, LLMFactories, TenantLLM
 from api.db.services.common_service import CommonService
 from api.db.services.langfuse_service import TenantLangfuseService
 from api.db.services.user_service import TenantService
@@ -35,16 +35,102 @@ class LLMFactoriesService(CommonService):
 class TenantLLMService(CommonService):
     model = TenantLLM
 
+    # These providers support explicitly configured self-hosted endpoints without an API key.
+    # Do not use this rule for arbitrary hosted providers with missing credentials.
+    KEYLESS_ENDPOINT_FACTORIES = ("Ollama", "Xinference", "LocalAI", "HuggingFace", "LM-Studio", "VLLM", "GPUStack", "OpenAI-API-Compatible")
+    # Oracle-mode DM cannot distinguish a stored empty string from NULL. Use a
+    # storage-only marker for an explicitly verified empty key; never send it to
+    # a model provider. Existing nonempty API keys are not rewritten.
+    EXPLICIT_KEYLESS = "__RAGFLOW_EXPLICIT_NO_API_KEY__"
+
+    @classmethod
+    def storage_api_key(cls, factory, api_key, api_base):
+        if (isinstance(DB, DamengDatabase) and factory in cls.KEYLESS_ENDPOINT_FACTORIES
+                and api_key in (None, "") and isinstance(api_base, str) and api_base.strip()):
+            return cls.EXPLICIT_KEYLESS
+        return api_key
+
+    @classmethod
+    def configured_condition(cls):
+        condition = cls.model.api_key.is_null(False)
+        if isinstance(DB, DamengDatabase):
+            # Rows from the old version may already have lost the empty key.
+            # A custom local model with an endpoint is evidence of an explicit
+            # configuration. Catalogue rows may be auto-seeded even without a
+            # credential; never grant those rows access merely because they exist.
+            catalog = LLM.select(LLM.llm_name).where(
+                (LLM.fid == cls.model.llm_factory) & (LLM.llm_name == cls.model.llm_name)
+            )
+            condition |= (cls.model.llm_factory.in_(cls.KEYLESS_ENDPOINT_FACTORIES)
+                          & (fn.LENGTH(fn.TRIM(cls.model.api_base)) > 0)
+                          & ~fn.EXISTS(catalog))
+            # Startup can seed catalogue rows for a system-selected local
+            # model. Preserve that *specific* configured model, not every row
+            # generated for its factory by get_init_tenant_llm().
+            for model_type, cfg in ((LLMType.CHAT, settings.CHAT_CFG), (LLMType.EMBEDDING, settings.EMBEDDING_CFG),
+                                    (LLMType.SPEECH2TEXT, settings.ASR_CFG), (LLMType.IMAGE2TEXT, settings.IMAGE2TEXT_CFG),
+                                    (LLMType.RERANK, settings.RERANK_CFG)):
+                if not isinstance(cfg, dict) or not cfg.get("model") or not cfg.get("factory") or cfg.get("api_key"):
+                    continue
+                factory = cfg["factory"]
+                model_name = cfg["model"].removesuffix("@" + factory)
+                selected = (cls.model.llm_factory == factory) & (cls.model.llm_name == model_name) & (cls.model.model_type == model_type.value)
+                base_url = cfg.get("base_url")
+                if factory in cls.KEYLESS_ENDPOINT_FACTORIES and isinstance(base_url, str) and base_url.strip():
+                    condition |= selected & (cls.model.api_base == base_url)
+                elif factory == "Builtin" and model_type == LLMType.EMBEDDING:
+                    condition |= selected
+            # Builtin embedding uses host configuration, not a tenant secret.
+            # Keep the historical local flag-embedding row and the explicitly
+            # selected TEI model, even when their stored credentials are NULL.
+            builtin_names = ["flag-embedding"]
+            if "tei-" in os.getenv("COMPOSE_PROFILES", ""):
+                tei_model = os.getenv("TEI_MODEL") or settings.EMBEDDING_MDL
+                if tei_model:
+                    builtin_names.append(tei_model.removesuffix("@Builtin"))
+            condition |= ((cls.model.llm_factory == "Builtin") & (cls.model.model_type == LLMType.EMBEDDING.value)
+                          & cls.model.llm_name.in_(builtin_names))
+        return condition
+
+    @classmethod
+    def _get_model_rows(cls, tenant_id, model_name, factory=None):
+        if not isinstance(DB, DamengDatabase):
+            args = {"tenant_id": tenant_id, "llm_name": model_name}
+            if factory:
+                args["llm_factory"] = factory
+            return cls.query(**args)
+        query = cls.model.select().where(
+            cls.model.tenant_id == tenant_id, cls.model.llm_name == model_name, cls.configured_condition()
+        )
+        if factory:
+            query = query.where(cls.model.llm_factory == factory)
+        return list(query)
+
+    @classmethod
+    @DB.connection_context()
+    def query_configured(cls, tenant_id, llm_name, model_type, llm_factory=None):
+        if not isinstance(DB, DamengDatabase):
+            return cls.query(tenant_id=tenant_id, llm_name=llm_name, llm_factory=llm_factory, model_type=model_type)
+        if not llm_name:
+            return []
+        if not llm_factory:
+            llm_name, llm_factory = cls.split_model_name_and_factory(llm_name)
+        return [model for model in cls._get_model_rows(tenant_id, llm_name, llm_factory) if model.model_type == model_type]
+
+    @classmethod
+    def model_api_key(cls, factory, api_key):
+        if (isinstance(DB, DamengDatabase) and factory in cls.KEYLESS_ENDPOINT_FACTORIES
+                and (api_key is None or api_key == cls.EXPLICIT_KEYLESS)):
+            return ""
+        return api_key
+
     @classmethod
     @DB.connection_context()
     def get_api_key(cls, tenant_id, model_name):
         if isinstance(DB, DamengDatabase) and not model_name:
             return None
         mdlnm, fid = TenantLLMService.split_model_name_and_factory(model_name)
-        if not fid:
-            objs = cls.query(tenant_id=tenant_id, llm_name=mdlnm)
-        else:
-            objs = cls.query(tenant_id=tenant_id, llm_name=mdlnm, llm_factory=fid)
+        objs = cls._get_model_rows(tenant_id, mdlnm, fid)
 
         if (not objs) and fid:
             if fid == "LocalAI":
@@ -55,7 +141,7 @@ class TenantLLMService(CommonService):
                 mdlnm += "___OpenAI-API"
             elif fid == "VLLM":
                 mdlnm += "___VLLM"
-            objs = cls.query(tenant_id=tenant_id, llm_name=mdlnm, llm_factory=fid)
+            objs = cls._get_model_rows(tenant_id, mdlnm, fid)
         if not objs:
             return None
         return objs[0]
@@ -64,7 +150,7 @@ class TenantLLMService(CommonService):
     @DB.connection_context()
     def get_my_llms(cls, tenant_id):
         fields = [cls.model.llm_factory, LLMFactories.logo, LLMFactories.tags, cls.model.model_type, cls.model.llm_name, cls.model.used_tokens, cls.model.status]
-        objs = cls.model.select(*fields).join(LLMFactories, on=(cls.model.llm_factory == LLMFactories.name)).where(cls.model.tenant_id == tenant_id, ~cls.model.api_key.is_null()).dicts()
+        objs = cls.model.select(*fields).join(LLMFactories, on=(cls.model.llm_factory == LLMFactories.name)).where(cls.model.tenant_id == tenant_id, cls.configured_condition()).dicts()
 
         return list(objs)
 
@@ -119,10 +205,11 @@ class TenantLLMService(CommonService):
             raise LookupError(f"No model configured for {llm_type}")
         model_config = cls.get_api_key(tenant_id, mdlnm)
         mdlnm, fid = TenantLLMService.split_model_name_and_factory(mdlnm)
-        if not model_config:  # for some cases seems fid mismatch
+        if not model_config and (not isinstance(DB, DamengDatabase) or not fid):  # legacy factory mismatch fallback for MySQL
             model_config = cls.get_api_key(tenant_id, mdlnm)
         if model_config:
             model_config = model_config.to_dict()
+            model_config["api_key"] = cls.model_api_key(model_config["llm_factory"], model_config["api_key"])
         elif llm_type == LLMType.EMBEDDING and fid == "Builtin" and "tei-" in os.getenv("COMPOSE_PROFILES", "") and mdlnm == os.getenv("TEI_MODEL", ""):
             embedding_cfg = settings.EMBEDDING_CFG
             model_config = {"llm_factory": "Builtin", "api_key": embedding_cfg["api_key"], "llm_name": mdlnm, "api_base": embedding_cfg["base_url"]}

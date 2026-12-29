@@ -104,9 +104,9 @@ class SearchService(CommonService):
         if keywords:
             query = query.where(fn.LOWER(cls.model.name).contains(keywords.lower()))
         if desc:
-            query = query.order_by(cls.model.getter_by(orderby).desc())
+            query = query.order_by(cls.get_sort_field(orderby).desc())
         else:
-            query = query.order_by(cls.model.getter_by(orderby).asc())
+            query = query.order_by(cls.get_sort_field(orderby).asc())
 
         count = query.count()
 

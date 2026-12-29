@@ -22,6 +22,7 @@ from typing import Any
 
 from werkzeug.security import check_password_hash
 from common.constants import ActiveEnum
+from common.account_validation import valid_name
 from api.db.services import UserService
 from api.db.joint_services.user_account_service import create_new_user, delete_user_data
 from api.db.services.canvas_service import UserCanvasService
@@ -80,7 +81,7 @@ class UserMgr:
     @staticmethod
     def create_user(username, password, role="user") -> dict:
         # Validate the email address
-        if not re.match(r"^[\w\._-]+@([\w_-]+\.)+[\w-]{2,}$", username):
+        if not valid_name(username, 255) or not re.match(r"^[\w\._-]+@([\w_-]+\.)+[\w-]{2,}$", username):
             raise AdminException(f"Invalid email address: {username}!")
         # Check if the email address is already used
         if UserService.query(email=username):
@@ -88,7 +89,7 @@ class UserMgr:
         # Construct user info data
         user_info_dict = {
             "email": username,
-            "nickname": "",  # ask user to edit it manually in settings.
+            "nickname": username.split("@", 1)[0][:100],
             "password": decrypt(password),
             "login_channel": "password",
             "is_superuser": role == "admin",

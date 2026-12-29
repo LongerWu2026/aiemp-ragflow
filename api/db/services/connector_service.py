@@ -18,10 +18,10 @@ from datetime import datetime
 from typing import Tuple, List
 
 from anthropic import BaseModel
-from peewee import SQL, fn
+from peewee import MySQLDatabase, SQL, fn
 
 from api.db import InputType
-from api.db.db_models import DB, Connector, SyncLogs, Connector2Kb, Knowledgebase
+from api.db.db_models import DB, Connector, SyncLogs, Connector2Kb, Knowledgebase, DateTimeTzField
 from api.db.dameng_database import DamengDatabase
 from api.db.services.common_service import CommonService
 from api.db.services.document_service import DocumentService
@@ -82,6 +82,17 @@ class ConnectorService(CommonService):
 
 class SyncLogsService(CommonService):
     model = SyncLogs
+
+    @classmethod
+    def _append_log(cls, field, message):
+        db = cls.model._meta.database
+        if isinstance(db, DamengDatabase):
+            # Oracle-mode DM treats NULL as the empty operand of ||.
+            return field.concat(message)
+        value = fn.COALESCE(field, "")
+        if isinstance(db, MySQLDatabase):
+            return fn.CONCAT(value, message)
+        return value.concat(message)
 
     @classmethod
     def list_sync_tasks(cls, connector_id=None, page_number=None, items_per_page=15) -> Tuple[List[dict], int]:
@@ -176,24 +187,42 @@ class SyncLogsService(CommonService):
             if task:
                 cls.model.update(status=TaskStatus.SCHEDULE,
                                  poll_range_start=poll_range_start,
-                                 error_msg=cls.model.error_msg + str(e),
-                                 full_exception_trace=cls.model.full_exception_trace + str(e)
+                                 error_msg=cls._append_log(cls.model.error_msg, str(e)),
+                                 full_exception_trace=cls._append_log(cls.model.full_exception_trace, str(e))
                                  ) \
                 .where(cls.model.id == task.id).execute()
                 ConnectorService.update_by_id(connector_id, {"status": TaskStatus.SCHEDULE})
 
     @classmethod
     def increase_docs(cls, id, min_update, max_update, doc_num, err_msg="", error_count=0):
-        cls.model.update(new_docs_indexed=cls.model.new_docs_indexed + doc_num,
-                         total_docs_indexed=cls.model.total_docs_indexed + doc_num,
-                         poll_range_start=fn.COALESCE(fn.LEAST(cls.model.poll_range_start,min_update), min_update),
-                         poll_range_end=fn.COALESCE(fn.GREATEST(cls.model.poll_range_end, max_update), max_update),
-                         error_msg=cls.model.error_msg + err_msg,
-                         error_count=cls.model.error_count + error_count,
-                         update_time=current_timestamp(),
-                         update_date=timestamp_to_date(current_timestamp())
-                         )\
-            .where(cls.model.id == id).execute()
+        min_update = DateTimeTzField.normalize(min_update)
+        max_update = DateTimeTzField.normalize(max_update)
+        model = cls.model
+        # These columns are ISO strings, not database timestamp columns. Legacy
+        # rows can have different UTC offsets; SQL LEAST/GREATEST would compare
+        # strings (or implicitly cast according to the database/session).
+        # Update the counters first to acquire the row's write lock, then read
+        # and update its bounds in the same transaction. Concurrent increments
+        # remain serialized, and invalid old cursors roll back the counters.
+        with model._meta.database.atomic():
+            now = current_timestamp()
+            model.update(
+                new_docs_indexed=model.new_docs_indexed + doc_num,
+                total_docs_indexed=model.total_docs_indexed + doc_num,
+                error_msg=cls._append_log(model.error_msg, err_msg),
+                error_count=model.error_count + error_count,
+                update_time=now,
+                update_date=timestamp_to_date(now),
+            ).where(model.id == id).execute()
+            row = model.select(model.poll_range_start, model.poll_range_end).where(model.id == id).first()
+            if row is None:
+                return
+            starts = [bound for bound in (row.poll_range_start, min_update) if bound is not None]
+            ends = [bound for bound in (row.poll_range_end, max_update) if bound is not None]
+            model.update(
+                poll_range_start=min(starts) if starts else None,
+                poll_range_end=max(ends) if ends else None,
+            ).where(model.id == id).execute()
 
     @classmethod
     def duplicate_and_parse(cls, kb, docs, tenant_id, src, auto_parse=True):

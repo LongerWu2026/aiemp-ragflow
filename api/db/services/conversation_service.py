@@ -40,9 +40,9 @@ class ConversationService(CommonService):
         if user_id:
             sessions = sessions.where(cls.model.user_id == user_id)
         if desc:
-            sessions = sessions.order_by(cls.model.getter_by(orderby).desc())
+            sessions = sessions.order_by(cls.get_sort_field(orderby).desc())
         else:
-            sessions = sessions.order_by(cls.model.getter_by(orderby).asc())
+            sessions = sessions.order_by(cls.get_sort_field(orderby).asc())
 
         sessions = sessions.paginate(page_number, items_per_page)
 

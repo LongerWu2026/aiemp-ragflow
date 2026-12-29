@@ -103,9 +103,9 @@ class DocumentService(CommonService):
         if run:
             docs = docs.where(cls.model.run.in_(run))
         if desc:
-            docs = docs.order_by(cls.model.getter_by(orderby).desc())
+            docs = docs.order_by(cls.get_sort_field(orderby).desc())
         else:
-            docs = docs.order_by(cls.model.getter_by(orderby).asc())
+            docs = docs.order_by(cls.get_sort_field(orderby).asc())
 
         count = docs.count()
         docs = docs.paginate(page_number, items_per_page)
@@ -159,6 +159,7 @@ class DocumentService(CommonService):
         if suffix:
             docs = docs.where(cls.model.suffix.in_(suffix))
 
+        sort_field = cls.get_sort_field(orderby)
         metadata_map = DocMetadataService.get_metadata_for_documents(None, kb_id)
         doc_ids_with_metadata = set(metadata_map.keys())
         if return_empty_metadata and doc_ids_with_metadata:
@@ -166,9 +167,9 @@ class DocumentService(CommonService):
 
         count = docs.count()
         if desc:
-            docs = docs.order_by(cls.model.getter_by(orderby).desc())
+            docs = docs.order_by(sort_field.desc())
         else:
-            docs = docs.order_by(cls.model.getter_by(orderby).asc())
+            docs = docs.order_by(sort_field.asc())
 
         if page_number and items_per_page:
             docs = docs.paginate(page_number, items_per_page)
@@ -782,7 +783,7 @@ class DocumentService(CommonService):
                     if t.progress == -1:
                         bad += 1
                     prg += t.progress if t.progress >= 0 else 0
-                    if t.progress_msg.strip():
+                    if (t.progress_msg or "").strip():
                         msg.append(t.progress_msg)
                     priority = max(priority, t.priority)
                 prg /= len(tsks)

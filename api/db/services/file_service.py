@@ -62,11 +62,11 @@ class FileService(CommonService):
             files = cls.model.select().where((cls.model.tenant_id == tenant_id), (cls.model.parent_id == pf_id), (fn.LOWER(cls.model.name).contains(keywords.lower())), ~(cls.model.id == pf_id))
         else:
             files = cls.model.select().where((cls.model.tenant_id == tenant_id), (cls.model.parent_id == pf_id), ~(cls.model.id == pf_id))
-        count = files.count()
         if desc:
-            files = files.order_by(cls.model.getter_by(orderby).desc())
+            files = files.order_by(cls.get_sort_field(orderby).desc())
         else:
-            files = files.order_by(cls.model.getter_by(orderby).asc())
+            files = files.order_by(cls.get_sort_field(orderby).asc())
+        count = files.count()
 
         files = files.paginate(page_number, items_per_page)
 

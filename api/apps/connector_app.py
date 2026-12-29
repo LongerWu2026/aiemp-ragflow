@@ -28,6 +28,7 @@ from api.db import InputType
 from api.db.services.connector_service import ConnectorService, SyncLogsService
 from api.utils.api_utils import get_data_error_result, get_json_result, get_request_json, validate_request
 from common.constants import RetCode, TaskStatus
+from common.account_validation import valid_name
 from common.data_source.config import GOOGLE_DRIVE_WEB_OAUTH_REDIRECT_URI, GMAIL_WEB_OAUTH_REDIRECT_URI, BOX_WEB_OAUTH_REDIRECT_URI, DocumentSource
 from common.data_source.google_util.constant import WEB_OAUTH_POPUP_TEMPLATE, GOOGLE_SCOPES
 from common.misc_utils import get_uuid
@@ -44,6 +45,9 @@ async def set_connector():
         conn = {fld: req[fld] for fld in ["prune_freq", "refresh_freq", "config", "timeout_secs"] if fld in req}
         ConnectorService.update_by_id(req["id"], conn)
     else:
+        for field in ("name", "source"):
+            if not valid_name(req.get(field), 128):
+                return get_data_error_result(message=f"Connector {field} must be non-empty and fit the 128-length limit.")
         req["id"] = get_uuid()
         conn = {
             "id": req["id"],

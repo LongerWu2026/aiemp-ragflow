@@ -30,6 +30,7 @@ from api.db.services.file_service import FileService
 from api.utils.file_utils import filename_type
 from api.utils.web_utils import CONTENT_TYPE_MAP
 from common import settings
+from common.account_validation import valid_name
 from common.constants import RetCode
 
 @manager.route('/file/upload', methods=['POST'])  # noqa: F821
@@ -193,6 +194,8 @@ async def create(tenant_id):
                   type: string
     """
     req = await get_request_json()
+    if not valid_name(req.get("name"), 255):
+        return get_json_result(data=False, message="File or folder name must be non-empty and fit the 255-length limit.", code=RetCode.BAD_REQUEST)
     pf_id = req.get("parent_id")
     input_file_type = req.get("type")
     if not pf_id:
@@ -557,6 +560,8 @@ async def rename(tenant_id):
               example: true
     """
     req = await get_request_json()
+    if not valid_name(req.get("name"), 255):
+        return get_json_result(data=False, message="File or folder name must be non-empty and fit the 255-length limit.", code=RetCode.BAD_REQUEST)
     try:
         e, file = FileService.get_by_id(req["file_id"])
         if not e:

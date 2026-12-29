@@ -64,6 +64,8 @@ class EvaluationService(CommonService):
         Returns:
             (success, dataset_id or error_message)
         """
+        if not isinstance(name, str) or not name.strip():
+            return False, "Dataset name cannot be empty"
         try:
             timestamp= current_timestamp()
             dataset_id = get_uuid()
@@ -95,8 +97,7 @@ class EvaluationService(CommonService):
             if dataset:
                 return dataset.to_dict()
             return None
-        except Exception as e:
-            logging.error(f"Error getting dataset {dataset_id}: {e}")
+        except EvaluationDataset.DoesNotExist:
             return None
 
     @classmethod
@@ -123,6 +124,8 @@ class EvaluationService(CommonService):
     @classmethod
     def update_dataset(cls, dataset_id: str, **kwargs) -> bool:
         """Update dataset"""
+        if "name" in kwargs and (not isinstance(kwargs["name"], str) or not kwargs["name"].strip()):
+            return False
         try:
             kwargs["update_time"] = current_timestamp()
             return EvaluationDataset.update(**kwargs).where(
@@ -166,6 +169,8 @@ class EvaluationService(CommonService):
         Returns:
             (success, case_id or error_message)
         """
+        if not isinstance(question, str) or not question.strip():
+            return False, "Question cannot be empty"
         try:
             case_id = get_uuid()
             case = {
@@ -233,12 +238,17 @@ class EvaluationService(CommonService):
         cur_timestamp = current_timestamp()
 
         try:
-            for case_data in cases:
+            for index, case_data in enumerate(cases, start=1):
+                question = case_data.get("question") if isinstance(case_data, dict) else None
+                if not isinstance(question, str) or not question.strip():
+                    # Keep the existing all-or-nothing count contract; do not write any rows.
+                    logging.warning("Invalid evaluation case at row %d: question must be non-empty text", index)
+                    return 0, len(cases)
                 case_id = get_uuid()
                 case_info = {
                     "id": case_id,
                     "dataset_id": dataset_id,
-                    "question": case_data.get("question", ""),
+                    "question": question,
                     "reference_answer": case_data.get("reference_answer"),
                     "relevant_doc_ids": case_data.get("relevant_doc_ids"),
                     "relevant_chunk_ids": case_data.get("relevant_chunk_ids"),
@@ -247,7 +257,9 @@ class EvaluationService(CommonService):
                 }
 
                 case_instances.append(EvaluationCase(**case_info))
-            EvaluationCase.bulk_create(case_instances, batch_size=300)
+            # Peewee may execute multiple INSERT batches; all must commit or roll back together.
+            with EvaluationCase._meta.database.atomic():
+                EvaluationCase.bulk_create(case_instances, batch_size=300)
             success_count = len(case_instances)
             failure_count = 0
 

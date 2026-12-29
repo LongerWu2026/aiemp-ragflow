@@ -39,7 +39,7 @@ from flask import json
 from api.utils.common import hash128
 from api.db.services.connector_service import ConnectorService, SyncLogsService
 from api.db.dameng_database import DamengDatabase, is_connection_error
-from api.db.db_models import DB
+from api.db.db_models import DB, DateTimeTzField
 from api.db.services.knowledgebase_service import KnowledgebaseService
 from common import settings
 from common.config_utils import show_configs
@@ -111,6 +111,9 @@ class SyncBase:
         SyncLogsService.schedule(task["connector_id"], task["kb_id"], task["poll_range_start"])
 
     async def _run_task_logic(self, task: dict):
+        # Normalize the input before connectors call timestamp() to establish
+        # the polling window. Naive values follow DateTimeTzField's UTC contract.
+        task["poll_range_start"] = DateTimeTzField.normalize(task["poll_range_start"])
         document_batch_generator = await self._generate(task)
 
         doc_num = 0
@@ -124,8 +127,9 @@ class SyncBase:
             if not document_batch:
                 continue
 
-            min_update = min(doc.doc_updated_at for doc in document_batch)
-            max_update = max(doc.doc_updated_at for doc in document_batch)
+            updated_at = [DateTimeTzField.normalize(doc.doc_updated_at) for doc in document_batch]
+            min_update = min(updated_at)
+            max_update = max(updated_at)
             next_update = max(next_update, max_update)
 
             docs = []
@@ -1336,9 +1340,9 @@ async def dispatch_tasks():
     tasks = []
     for task in pending_tasks:
         if task["poll_range_start"]:
-            task["poll_range_start"] = task["poll_range_start"].astimezone(timezone.utc)
+            task["poll_range_start"] = DateTimeTzField.normalize(task["poll_range_start"])
         if task["poll_range_end"]:
-            task["poll_range_end"] = task["poll_range_end"].astimezone(timezone.utc)
+            task["poll_range_end"] = DateTimeTzField.normalize(task["poll_range_end"])
         func = func_factory[task["source"]](task["config"])
         tasks.append(asyncio.create_task(func(task)))
 

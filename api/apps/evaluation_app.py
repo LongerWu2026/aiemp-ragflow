@@ -56,12 +56,13 @@ async def create_dataset():
     """
     try:
         req = await get_request_json()
-        name = req.get("name", "").strip()
+        name = req.get("name")
         description = req.get("description", "")
         kb_ids = req.get("kb_ids", [])
-        
-        if not name:
+
+        if not isinstance(name, str) or not name.strip():
             return get_data_error_result(message="Dataset name cannot be empty")
+        name = name.strip()
         
         if not kb_ids or not isinstance(kb_ids, list):
             return get_data_error_result(message="kb_ids must be a non-empty list")
@@ -146,7 +147,9 @@ async def update_dataset(dataset_id):
         req.pop("tenant_id", None)
         req.pop("created_by", None)
         req.pop("create_time", None)
-        
+        if "name" in req and (not isinstance(req["name"], str) or not req["name"].strip()):
+            return get_data_error_result(message="Dataset name cannot be empty")
+
         success = EvaluationService.update_dataset(dataset_id, **req)
         
         if not success:
@@ -192,10 +195,10 @@ async def add_test_case(dataset_id):
     """
     try:
         req = await get_request_json()
-        question = req.get("question", "").strip()
-        
-        if not question:
+        question = req.get("question")
+        if not isinstance(question, str) or not question.strip():
             return get_data_error_result(message="Question cannot be empty")
+        question = question.strip()
         
         success, result = EvaluationService.add_test_case(
             dataset_id=dataset_id,

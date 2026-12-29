@@ -37,6 +37,7 @@ from common.misc_utils import get_uuid
 from common.time_utils import current_timestamp, datetime_format, get_format_time
 from common.connection_utils import sync_construct_response
 from common import settings
+from common.account_validation import account_nickname, tenant_name
 
 
 def setup_auth(login_manager):
@@ -108,7 +109,7 @@ def add_tenant_for_admin(user_info: dict, role: str):
 
     tenant = {
         "id": user_info["id"],
-        "name": user_info["nickname"] + "‘s Kingdom",
+        "name": tenant_name(account_nickname(user_info.get("nickname"), user_info.get("email"))),
         "llm_id": settings.CHAT_MDL,
         "embd_id": settings.EMBEDDING_MDL,
         "asr_id": settings.ASR_MDL,

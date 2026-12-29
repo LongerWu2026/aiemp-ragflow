@@ -24,7 +24,8 @@ from api.db.services.tenant_llm_service import LLMFactoriesService, TenantLLMSer
 from api.db.services.llm_service import LLMService
 from api.utils.api_utils import get_allowed_llm_factories, get_data_error_result, get_json_result, get_request_json, server_error_response, validate_request
 from common.constants import StatusEnum, LLMType
-from api.db.db_models import TenantLLM
+from api.db.db_models import DB, TenantLLM
+from api.db.dameng_database import DamengDatabase
 from rag.utils.base64_image import test_image
 from rag.llm import EmbeddingModel, ChatModel, RerankModel, CvModel, TTSModel, OcrModel, Seq2txtModel
 
@@ -123,6 +124,8 @@ async def set_api_key():
         return get_data_error_result(message=msg)
 
     llm_config = {"api_key": req["api_key"], "api_base": req.get("base_url", "")}
+    if any([embd_passed, chat_passed, rerank_passed]):
+        llm_config["api_key"] = TenantLLMService.storage_api_key(factory, llm_config["api_key"], llm_config["api_base"])
     for n in ["model_type", "llm_name"]:
         if n in req:
             llm_config[n] = req[n]
@@ -151,6 +154,8 @@ async def add_llm():
     factory = req["llm_factory"]
     api_key = req.get("api_key", "x")
     llm_name = req.get("llm_name")
+    if not isinstance(llm_name, str) or not llm_name.strip():
+        return get_data_error_result(message="A nonempty model name is required")
     timeout_seconds = int(os.environ.get("LLM_TIMEOUT_SECONDS", 10))
 
     if factory not in [f.name for f in get_allowed_llm_factories()]:
@@ -227,7 +232,7 @@ async def add_llm():
     mdl_nm = llm["llm_name"].split("___")[0]
     extra = {"provider": factory}
     model_type = llm["model_type"]
-    model_api_key = llm["api_key"]
+    model_api_key = TenantLLMService.model_api_key(factory, llm["api_key"])
     model_base_url = llm.get("api_base", "")
     match model_type:
         case LLMType.EMBEDDING.value:
@@ -334,6 +339,8 @@ async def add_llm():
     if msg:
         return get_data_error_result(message=msg)
 
+    # Only record an explicit keyless configuration after the model checks above.
+    llm["api_key"] = TenantLLMService.storage_api_key(factory, llm["api_key"], llm["api_base"])
     if not TenantLLMService.filter_update([TenantLLM.tenant_id == current_user.id, TenantLLM.llm_factory == factory, TenantLLM.llm_name == llm["llm_name"]], llm):
         TenantLLMService.save(**llm)
 
@@ -425,11 +432,17 @@ async def list_app():
         TenantLLMService.ensure_mineru_from_env(tenant_id)
         objs = TenantLLMService.query(tenant_id=tenant_id)
         facts = set([o.to_dict()["llm_factory"] for o in objs if o.api_key and o.status == StatusEnum.VALID.value])
+        configured = None
+        if isinstance(DB, DamengDatabase):
+            configured = {(row["llm_name"], row["llm_factory"]) for row in TenantLLMService.get_my_llms(tenant_id)
+                          if row["status"] == StatusEnum.VALID.value}
         status = {(o.llm_name + "@" + o.llm_factory) for o in objs if o.status == StatusEnum.VALID.value}
         llms = LLMService.get_all()
         llms = [m.to_dict() for m in llms if m.status == StatusEnum.VALID.value and m.fid not in weighted and (m.fid == "Builtin" or (m.llm_name + "@" + m.fid) in status)]
         for m in llms:
             m["available"] = m["fid"] in facts or m["llm_name"].lower() == "flag-embedding" or m["fid"] in self_deployed
+            if configured is not None and m["fid"] != "Builtin":
+                m["available"] = (m["llm_name"], m["fid"]) in configured
             if "tei-" in os.getenv("COMPOSE_PROFILES", "") and m["model_type"] == LLMType.EMBEDDING and m["fid"] == "Builtin" and m["llm_name"] == os.getenv("TEI_MODEL", ""):
                 m["available"] = True
 
@@ -437,7 +450,8 @@ async def list_app():
         for o in objs:
             if o.llm_name + "@" + o.llm_factory in llm_set:
                 continue
-            llms.append({"llm_name": o.llm_name, "model_type": o.model_type, "fid": o.llm_factory, "available": True, "status": StatusEnum.VALID.value})
+            available = configured is None or (o.llm_name, o.llm_factory) in configured
+            llms.append({"llm_name": o.llm_name, "model_type": o.model_type, "fid": o.llm_factory, "available": available, "status": StatusEnum.VALID.value if configured is None else o.status})
 
         res = {}
         for m in llms:

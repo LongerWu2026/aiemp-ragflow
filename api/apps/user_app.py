@@ -60,6 +60,7 @@ from api.utils.web_utils import (
     captcha_key,
 )
 from common import settings
+from common.account_validation import account_nickname, tenant_name, text_length, valid_name, ACCOUNT_NAME_LIMIT
 from common.http_client import async_request
 
 
@@ -431,7 +432,7 @@ async def feishu_callback():
                     "access_token": session["access_token"],
                     "email": email_address,
                     "avatar": avatar,
-                    "nickname": user_info["en_name"],
+                    "nickname": user_info.get("en_name") or user_info.get("name"),
                     "login_channel": "feishu",
                     "last_login_time": get_format_time(),
                     "is_superuser": False,
@@ -552,6 +553,9 @@ async def setting_user():
         if new_password:
             update_dict["password"] = generate_password_hash(decrypt(new_password))
 
+    if "nickname" in request_data and not valid_name(request_data["nickname"], ACCOUNT_NAME_LIMIT):
+        return get_data_error_result(message="Nickname must be non-empty and fit the account nickname length limit.")
+
     for k in request_data.keys():
         if k in [
             "password",
@@ -628,10 +632,11 @@ def rollback_user_registration(user_id):
 
 @account_transaction(DB)
 def user_register(user_id, user):
+    user["nickname"] = account_nickname(user.get("nickname"), user.get("email"))
     user["id"] = user_id
     tenant = {
         "id": user_id,
-        "name": user["nickname"] + "‘s Kingdom",
+        "name": tenant_name(user["nickname"]),
         "llm_id": settings.CHAT_MDL,
         "embd_id": settings.EMBEDDING_MDL,
         "asr_id": settings.ASR_MDL,
@@ -711,7 +716,7 @@ async def user_add():
     email_address = req["email"]
 
     # Validate the email address
-    if not re.match(r"^[\w\._-]+@([\w_-]+\.)+[\w-]{2,}$", email_address):
+    if not valid_name(email_address, 255) or not re.match(r"^[\w\._-]+@([\w_-]+\.)+[\w-]{2,}$", email_address):
         return get_json_result(
             data=False,
             message=f"Invalid email address: {email_address}!",
@@ -728,6 +733,8 @@ async def user_add():
 
     # Construct user info data
     nickname = req["nickname"]
+    if not valid_name(nickname, ACCOUNT_NAME_LIMIT):
+        return get_data_error_result(message="Nickname must be non-empty and fit the account nickname length limit.")
     user_dict = {
         "access_token": get_uuid(),
         "email": email_address,
@@ -841,6 +848,9 @@ async def set_tenant_info():
           type: object
     """
     req = await get_request_json()
+    name = req.get("name")
+    if name is not None and (not isinstance(name, str) or text_length(name) > ACCOUNT_NAME_LIMIT):
+        return get_data_error_result(message="Tenant name must fit the account name length limit.")
     try:
         tid = req.pop("tenant_id")
         TenantService.update_by_id(tid, req)

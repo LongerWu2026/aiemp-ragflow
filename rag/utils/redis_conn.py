@@ -348,9 +348,12 @@ class RedisDB:
         return False
 
     def queue_product(self, queue, message) -> bool:
+        # Serialization is a payload error, not a network error. Fail before
+        # touching Redis so invalid keys/values never trigger misleading
+        # reconnects or "Can't access Redis" from the caller.
+        payload = {"message": json.dumps(message)}
         for _ in range(3):
             try:
-                payload = {"message": json.dumps(message)}
                 self.REDIS.xadd(queue, payload)
                 return True
             except Exception as e:

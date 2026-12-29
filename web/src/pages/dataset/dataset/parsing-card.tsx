@@ -56,7 +56,7 @@ export const PopoverContent = ({ record }: IProps) => {
     {
       key: 'progress_msg',
       label: t('knowledgeDetails.progressMsg'),
-      children: replaceText(record.progress_msg.trim()),
+      children: replaceText(record.progress_msg?.trim() ?? ''),
     },
   ];
 

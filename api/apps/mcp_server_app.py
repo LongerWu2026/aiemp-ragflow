@@ -67,6 +67,10 @@ def detail() -> Response:
         return server_error_response(e)
 
 
+def _valid_mcp_name(value):
+    return isinstance(value, str) and bool(value.strip()) and len(value.encode("utf-8")) <= 255
+
+
 @manager.route("/create", methods=["POST"])  # noqa: F821
 @login_required
 @validate_request("name", "url", "server_type")
@@ -74,12 +78,12 @@ async def create() -> Response:
     req = await get_request_json()
 
     server_type = req.get("server_type", "")
-    if server_type not in VALID_MCP_SERVER_TYPES:
+    if not isinstance(server_type, str) or server_type not in VALID_MCP_SERVER_TYPES:
         return get_data_error_result(message="Unsupported MCP server type.")
 
     server_name = req.get("name", "")
-    if not server_name or len(server_name.encode("utf-8")) > 255:
-        return get_data_error_result(message=f"Invalid MCP name or length is {len(server_name)} which is large than 255.")
+    if not _valid_mcp_name(server_name):
+        return get_data_error_result(message="MCP name must be non-empty and at most 255 UTF-8 bytes.")
 
     e, _ = MCPServerService.get_by_name_and_tenant(name=server_name, tenant_id=current_user.id)
     if e:
@@ -134,11 +138,11 @@ async def update() -> Response:
         return get_data_error_result(message=f"Cannot find MCP server {mcp_id} for user {current_user.id}")
 
     server_type = req.get("server_type", mcp_server.server_type)
-    if server_type and server_type not in VALID_MCP_SERVER_TYPES:
+    if not isinstance(server_type, str) or server_type not in VALID_MCP_SERVER_TYPES:
         return get_data_error_result(message="Unsupported MCP server type.")
     server_name = req.get("name", mcp_server.name)
-    if server_name and len(server_name.encode("utf-8")) > 255:
-        return get_data_error_result(message=f"Invalid MCP name or length is {len(server_name)} which is large than 255.")
+    if not _valid_mcp_name(server_name):
+        return get_data_error_result(message="MCP name must be non-empty and at most 255 UTF-8 bytes.")
     url = req.get("url", mcp_server.url)
     if not url:
         return get_data_error_result(message="Invalid url.")
@@ -214,8 +218,12 @@ async def import_multiple() -> Response:
                 results.append({"server": server_name, "success": False, "message": "Missing required fields (type or url)"})
                 continue
 
-            if not server_name or len(server_name.encode("utf-8")) > 255:
-                results.append({"server": server_name, "success": False, "message": f"Invalid MCP name or length is {len(server_name)} which is large than 255."})
+            if not isinstance(config["type"], str) or config["type"] not in VALID_MCP_SERVER_TYPES:
+                results.append({"server": server_name, "success": False, "message": "Unsupported MCP server type."})
+                continue
+
+            if not _valid_mcp_name(server_name):
+                results.append({"server": server_name, "success": False, "message": "MCP name must be non-empty and at most 255 UTF-8 bytes."})
                 continue
 
             base_name = server_name
@@ -228,6 +236,10 @@ async def import_multiple() -> Response:
                     break
                 new_name = f"{base_name}_{counter}"
                 counter += 1
+
+            if not _valid_mcp_name(new_name):
+                results.append({"server": base_name, "success": False, "message": "Generated MCP name exceeds 255 UTF-8 bytes; choose a shorter name."})
+                continue
 
             create_data = {
                 "id": get_uuid(),
@@ -408,7 +420,7 @@ async def test_mcp() -> Response:
         return get_data_error_result(message="Invalid MCP url.")
 
     server_type = req.get("server_type", "")
-    if server_type not in VALID_MCP_SERVER_TYPES:
+    if not isinstance(server_type, str) or server_type not in VALID_MCP_SERVER_TYPES:
         return get_data_error_result(message="Unsupported MCP server type.")
 
     timeout = get_float(req, "timeout", 10)

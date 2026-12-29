@@ -33,6 +33,7 @@ from api.utils.api_utils import get_json_result, get_request_json
 from api.utils.file_utils import filename_type
 from api.utils.web_utils import CONTENT_TYPE_MAP
 from common import settings
+from common.account_validation import valid_name
 
 @manager.route('/upload', methods=['POST'])  # noqa: F821
 @login_required
@@ -131,6 +132,8 @@ async def upload():
 @validate_request("name")
 async def create():
     req = await get_request_json()
+    if not valid_name(req.get("name"), 255):
+        return get_data_error_result(message="File or folder name must be non-empty and fit the 255-length limit.")
     pf_id = req.get("parent_id")
     input_file_type = req.get("type")
     if not pf_id:
@@ -311,6 +314,8 @@ async def rm():
 @validate_request("file_id", "name")
 async def rename():
     req = await get_request_json()
+    if not valid_name(req.get("name"), 255):
+        return get_data_error_result(message="File or folder name must be non-empty and fit the 255-length limit.")
     try:
         e, file = FileService.get_by_id(req["file_id"])
         if not e:

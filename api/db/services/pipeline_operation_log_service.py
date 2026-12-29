@@ -216,11 +216,11 @@ class PipelineOperationLogService(CommonService):
         if create_date_to:
             logs = logs.where(cls.model.create_date <= create_date_to)
 
-        count = logs.count()
         if desc:
-            logs = logs.order_by(cls.model.getter_by(orderby).desc())
+            logs = logs.order_by(cls.get_sort_field(orderby).desc())
         else:
-            logs = logs.order_by(cls.model.getter_by(orderby).asc())
+            logs = logs.order_by(cls.get_sort_field(orderby).asc())
+        count = logs.count()
 
         if page_number and items_per_page:
             logs = logs.paginate(page_number, items_per_page)
@@ -253,11 +253,11 @@ class PipelineOperationLogService(CommonService):
         if create_date_to:
             logs = logs.where(cls.model.create_date <= create_date_to)
 
-        count = logs.count()
         if desc:
-            logs = logs.order_by(cls.model.getter_by(orderby).desc())
+            logs = logs.order_by(cls.get_sort_field(orderby).desc())
         else:
-            logs = logs.order_by(cls.model.getter_by(orderby).asc())
+            logs = logs.order_by(cls.get_sort_field(orderby).asc())
+        count = logs.count()
 
         if page_number and items_per_page:
             logs = logs.paginate(page_number, items_per_page)

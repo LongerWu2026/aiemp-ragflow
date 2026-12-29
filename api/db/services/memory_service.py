@@ -20,6 +20,7 @@ from api.db.services import duplicate_name
 from api.db.services.common_service import CommonService
 from api.utils.memory_utils import calculate_memory_type
 from api.constants import MEMORY_NAME_LIMIT
+from common.account_validation import valid_name
 from common.misc_utils import get_uuid
 from common.time_utils import get_format_time, current_timestamp
 from memory.utils.prompt_util import PromptAssembler
@@ -108,13 +109,15 @@ class MemoryService(CommonService):
     @classmethod
     @DB.connection_context()
     def create_memory(cls, tenant_id: str, name: str, memory_type: List[str], embd_id: str, llm_id: str):
+        if not valid_name(name, MEMORY_NAME_LIMIT):
+            return False, f"Memory name must be nonempty and fit the database column limit ({MEMORY_NAME_LIMIT})."
         # Deduplicate name within tenant
         memory_name = duplicate_name(
             cls.query,
             name=name,
             tenant_id=tenant_id
         )
-        if len(memory_name) > MEMORY_NAME_LIMIT:
+        if not valid_name(memory_name, MEMORY_NAME_LIMIT):
             return False, f"Memory name {memory_name} exceeds limit of {MEMORY_NAME_LIMIT}."
 
         timestamp = current_timestamp()
@@ -152,11 +155,15 @@ class MemoryService(CommonService):
         if "memory_type" in update_dict and isinstance(update_dict["memory_type"], list):
             update_dict["memory_type"] = calculate_memory_type(update_dict["memory_type"])
         if "name" in update_dict:
+            if not valid_name(update_dict["name"], MEMORY_NAME_LIMIT):
+                raise ValueError(f"Memory name must be nonempty and fit the database column limit ({MEMORY_NAME_LIMIT}).")
             update_dict["name"] = duplicate_name(
                 cls.query,
                 name=update_dict["name"],
                 tenant_id=tenant_id
             )
+            if not valid_name(update_dict["name"], MEMORY_NAME_LIMIT):
+                raise ValueError(f"Deduplicated memory name exceeds database column limit ({MEMORY_NAME_LIMIT}).")
         update_dict.update({
             "update_time": current_timestamp(),
             "update_date": get_format_time()

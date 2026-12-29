@@ -28,6 +28,7 @@ from common.misc_utils import get_uuid
 from common.time_utils import current_timestamp, datetime_format
 from common.constants import StatusEnum
 from common import settings
+from common.account_validation import account_nickname, ACCOUNT_NAME_LIMIT, valid_name
 
 
 class UserService(CommonService):
@@ -62,8 +63,39 @@ class UserService(CommonService):
                 logging.warning("UserService.query: Rejecting invalidated access_token")
                 return cls.model.select().where(cls.model.id == "INVALID_LOGOUT_TOKEN")  # Returns empty result
 
-        # Call parent query method for valid requests
+        # Email identity follows the existing MySQL case-insensitive lookup in DM.
+        # Resolve it first so a historical case collision can never select an
+        # arbitrary account in password reset, OAuth or administrator operations.
+        if "email" in kwargs:
+            email = kwargs.pop("email")
+            users = cls._email_matches(email)
+            if not users:
+                return []
+            if not kwargs:
+                return users
+            if "id" in kwargs:
+                requested_ids = kwargs["id"]
+                if isinstance(requested_ids, (list, set)):
+                    if users[0].id not in requested_ids:
+                        return []
+                elif requested_ids is not None and requested_ids != users[0].id:
+                    return []
+            kwargs["id"] = users[0].id
+
         return super().query(cols=cols, reverse=reverse, order_by=order_by, **kwargs)
+
+    @classmethod
+    def _email_matches(cls, email):
+        if not isinstance(email, str) or not email.strip():
+            return []
+        condition = cls.model.email == email
+        if settings.DATABASE_TYPE.lower() == "dameng":
+            condition = peewee.fn.LOWER(cls.model.email) == peewee.fn.LOWER(email)
+        users = list(cls.model.select().where(condition).limit(2))
+        if len(users) > 1:
+            # Fail closed and require an administrator to resolve the collision.
+            raise ValueError("Multiple accounts match this email. Contact an administrator to resolve the duplicate accounts.")
+        return users
 
     @classmethod
     @DB.connection_context()
@@ -94,9 +126,9 @@ class UserService(CommonService):
         Returns:
             User object if authentication successful, None otherwise.
         """
-        user = cls.model.select().where((cls.model.email == email),
-                                        (cls.model.status == StatusEnum.VALID.value)).first()
-        if user and check_password_hash(str(user.password), password):
+        users = cls._email_matches(email)
+        user = users[0] if users else None
+        if user and user.status == StatusEnum.VALID.value and check_password_hash(str(user.password), password):
             return user
         else:
             return None
@@ -104,12 +136,14 @@ class UserService(CommonService):
     @classmethod
     @DB.connection_context()
     def query_user_by_email(cls, email):
-        users = cls.model.select().where((cls.model.email == email))
-        return list(users)
+        return cls._email_matches(email)
 
     @classmethod
     @DB.connection_context()
     def save(cls, **kwargs):
+        if not valid_name(kwargs.get("email"), 255):
+            raise ValueError("Email must be non-empty and fit the account email length limit.")
+        kwargs["nickname"] = account_nickname(kwargs.get("nickname"), kwargs.get("email"))
         if "id" not in kwargs:
             kwargs["id"] = get_uuid()
         if "password" in kwargs:
@@ -138,6 +172,11 @@ class UserService(CommonService):
     def update_user(cls, user_id, user_dict):
         with DB.atomic():
             if user_dict:
+                if "nickname" in user_dict and not valid_name(user_dict["nickname"], ACCOUNT_NAME_LIMIT):
+                    raise ValueError("Nickname must be non-empty and fit the account nickname length limit.")
+                if "email" in user_dict and not valid_name(user_dict["email"], 255):
+                    raise ValueError("Email must be non-empty and fit the account email length limit.")
+                user_dict = user_dict.copy()
                 user_dict["update_time"] = current_timestamp()
                 user_dict["update_date"] = datetime_format(datetime.now())
                 cls.model.update(user_dict).where(

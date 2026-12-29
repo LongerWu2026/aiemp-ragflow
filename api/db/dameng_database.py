@@ -26,7 +26,7 @@ _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def quote_identifier(identifier):
-    if not _IDENTIFIER_RE.match(identifier or ""):
+    if not _IDENTIFIER_RE.fullmatch(identifier or ""):
         raise OperationalError(f"Invalid DaMeng identifier: {identifier!r}")
     return f'"{identifier}"'
 
@@ -84,6 +84,8 @@ class DamengColumn:
     data_type: str
     nullable: bool
     length: int | None
+    precision: int | None = None
+    scale: int | None = None
 
 
 class DamengContext(Context):
@@ -199,7 +201,15 @@ class DamengDatabase(Database):
         return cursor.rowcount
 
     def _owner(self, schema=None):
-        return (schema or self._dm_schema or self._dm_user).upper()
+        # Unquoted schema names follow SQL's uppercase normalization. An
+        # explicitly quoted configuration denotes the exact existing owner.
+        owner = schema or self._dm_schema or self._dm_user
+        if owner.startswith('"') and owner.endswith('"'):
+            owner = owner[1:-1]
+        else:
+            owner = owner.upper()
+        quote_identifier(owner)  # reject malformed/unsupported identifiers
+        return owner
 
     def _table_candidates(self, table):
         names = [table]
@@ -220,12 +230,15 @@ class DamengDatabase(Database):
 
     def get_schema_columns(self, table, schema=None):
         cursor = self.execute_sql(
-            "SELECT COLUMN_NAME, DATA_TYPE, NULLABLE, DATA_LENGTH "
+            "SELECT COLUMN_NAME, DATA_TYPE, NULLABLE, DATA_LENGTH, DATA_PRECISION, DATA_SCALE "
             "FROM ALL_TAB_COLUMNS WHERE OWNER = ? AND TABLE_NAME = ? ORDER BY COLUMN_ID",
             (self._owner(schema), table),
         )
-        return [DamengColumn(name, data_type, nullable == "Y", length)
-                for name, data_type, nullable, length in cursor.fetchall()]
+        try:
+            return [DamengColumn(name, data_type, nullable == "Y", length, precision, scale)
+                    for name, data_type, nullable, length, precision, scale in cursor.fetchall()]
+        finally:
+            cursor.close()
 
     def get_columns(self, table, schema=None):
         table_names = [table]
